@@ -275,12 +275,19 @@ def write_title(slide, text, kind):
     tf = ph.text_frame
     tf.word_wrap = True
     tf.clear()
-    p = tf.paragraphs[0]
-    p.text = text
+    width_in = emu(ph.width) or 8.0
+    height_in = emu(ph.height) or 1.2
+    # 溢出降级：估算超出则按阶梯降字号，不破下限
     if kind == "title":
         size = TITLE_SLIDE_MAIN
+        while size > TITLE_LONG and est_height(text, width_in, size) > height_in * 0.95:
+            size -= 2.0
     else:
-        size = TITLE_MAX if len(text) <= 40 else max(TITLE_LONG, TITLE_MAX - (len(text) - 40) // 8 * 1.5)
+        size = TITLE_MAX
+        while size > TITLE_LONG and est_height(text, width_in, size) > height_in * 0.95:
+            size -= 1.0
+    p = tf.paragraphs[0]
+    p.text = text
     for run in p.runs:
         _set_run(run, size, bold=(kind != "title"))
     return ph
@@ -444,23 +451,28 @@ def _resolve_figure_box(slide, sw_in, sh_in, has_bullets):
     return (0.6, top, sw_in - 1.2, max(1.0, sh_in - top - 0.6))
 
 
-def add_footer(slide, footer_text, page_num, show):
-    """内容页统一页脚 + 页码。优先占位符，否则固定位置文本框。"""
+def add_footer(slide, footer_text, page_num, show, sw_in, sh_in):
+    """内容页统一页脚 + 页码。优先占位符，否则按页面尺寸放固定文本框。"""
     if not show:
         return
-    fp = find_placeholder(slide, PP_PLACEHOLDER.FOOTER)
-    if fp is not None and footer_text:
-        fp.text_frame.clear()
-        fp.text_frame.paragraphs[0].text = footer_text
+    # 页脚文本（独立处理）
+    if footer_text:
+        fp = find_placeholder(slide, PP_PLACEHOLDER.FOOTER)
+        if fp is not None:
+            fp.text_frame.clear()
+            fp.text_frame.paragraphs[0].text = footer_text
+        else:
+            tb = slide.shapes.add_textbox(Inches(0.5), Inches(sh_in - 0.55),
+                                          Inches(max(2.0, sw_in - 2.0)), Inches(0.35))
+            tb.text_frame.paragraphs[0].text = footer_text
+    # 页码（独立处理）
     sp = find_placeholder(slide, PP_PLACEHOLDER.SLIDE_NUMBER)
     if sp is not None:
         sp.text_frame.clear()
         sp.text_frame.paragraphs[0].text = str(page_num)
     else:
-        if footer_text:
-            tb = slide.shapes.add_textbox(Inches(0.5), Inches(6.95), Inches(6.0), Inches(0.35))
-            tb.text_frame.paragraphs[0].text = footer_text
-        tb2 = slide.shapes.add_textbox(Inches(12.3), Inches(6.95), Inches(0.6), Inches(0.35))
+        tb2 = slide.shapes.add_textbox(Inches(sw_in - 1.0), Inches(sh_in - 0.55),
+                                       Inches(0.6), Inches(0.35))
         tb2.text_frame.paragraphs[0].text = str(page_num)
 
 
@@ -512,7 +524,8 @@ def build(plan, template_path, out_pptx, out_evidence):
         except Exception as e:
             change_log.append({"page": i + 1, "action": "notes_failed", "detail": str(e)})
 
-        add_footer(slide, footer_text, i + 1, show=kind not in ("title", "section"))
+        add_footer(slide, footer_text, i + 1, show=kind not in ("title", "section"),
+                   sw_in=sw_in, sh_in=sh_in)
 
         evidence.append({
             "page": i + 1,
