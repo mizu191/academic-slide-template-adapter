@@ -34,7 +34,7 @@ description: 把学术论文或研究材料组织成可编辑演示稿，并真�
 1. 读 `/input/case.json`，记录：`case_id`、输入文件路径（论文 PDF、模板 `.pptx`、可能的起始演示稿 `.pptx`、可能的图表/图片目录）、约束（听众 audience、时长 duration、目标页数 slide_count / 页数范围）、以及 **output_contract**（result.json 必须包含的全部字段，见 §10）。
 2. 读 `/input/task.md`（如有），记录案例级别的额外要求（页型、必须包含的图表、语言、讲解逻辑等）。任务书优先于本 Skill 的默认约定。
 3. `ls -R /input` 与 `ls /app/work` 确认实际存在的文件；用 `file <path>` 确认类型（PDF/PPTX/PNG/…）。缺失项要显式记录，不要假装存在。
-4. 用 `fc-list`（font-discovery）确认可用的中英文字体，记录到模板报告；用 `soffice --version` 与 `python -c "import pptx, PIL; print(pptx.__version__)"` 确认工具可用。
+4. 用 `fc-list`（font-discovery）确认可用的中英文字体，记录到模板报告；用 `soffice --version` 与 `python -c "import pptx, PIL; print(pptx.__version__)"` 确认工具可用。若 python-pptx / Pillow 缺失，先 `pip install python-pptx Pillow`（离线失败则记录，并改用 LibreOffice 转 PDF + 手动可编辑对象的最小方案，结果标 `status=partial`）。
 
 ## 3. 总流程（九个阶段，按序执行）
 
@@ -62,7 +62,7 @@ pdfimages -png -f <figpage> -l <figpage> /input/paper.pdf /app/work/img   # 抽�
 pdftoppm -png -r 200 -f <figpage> -l <figpage> /input/paper.pdf /app/work/figpage  # 整页渲染备用
 ```
 
-若案例在 `case.json` 里直接给出图/表文件，优先用给定文件。若起始演示稿（旧 .pptx）是内容源，则用 `python scripts/build_deck.py inspect --deck <old.pptx> --out /app/work/old_deck.json` 提取其每页文本、图片与备注作为迁移来源。
+若案例在 `case.json` 里直接给出图/表文件，优先用给定文件。若起始演示稿（旧 .pptx）是内容源，则用 `python scripts/build_deck.py inspect --pptx <old.pptx> --out /app/work/old_deck.json` 提取其每页文本、图片与备注作为迁移来源。
 
 **必须提炼出的四要素**（缺一则如实标为“材料未提供”）：
 - **研究问题**：一句话 + 动机/空白（gap）。
@@ -121,7 +121,7 @@ pdftoppm -png -r 200 -f <figpage> -l <figpage> /input/paper.pdf /app/work/figpag
 ## 6. 模板剖析（阶段 4）
 
 ```bash
-python scripts/build_deck.py inspect --template /input/template.pptx --out /app/work/template.json
+python scripts/build_deck.py inspect --pptx /input/template.pptx --out /app/work/template.json
 ```
 
 该命令输出：母版数、每张版式（`layout`）的名称、占位符（idx / type / name / 位置尺寸）、主题字体（major/minor 的 latin 与 ea）与主题色（accent1…6、dk1/lt1）。据此建立**页型→版式映射**：
@@ -250,6 +250,8 @@ pdftotext -layout /app/output/deck.pdf /app/work/deck.pdf.txt
 | 脚本异常 | 读报错；按本文规则内联 python-pptx 重建；同一失败不重复第三次 |
 
 ## 13. 可复用资源
+
+> **脚本路径**：本 Skill 的脚本与本 `SKILL.md` 同目录，运行时常位于 `/skills/weekly-skill/scripts/` 或 `/app/submission/scripts/`。执行前先 `ls /skills/weekly-skill/scripts /app/submission/scripts 2>/dev/null` 定位；两个路径都找不到时，按本文规则用内联 python-pptx 代码回退（规则以本文为准，脚本只是实现）。
 
 - `scripts/build_deck.py`：`inspect`（模板剖析）/ `build`（plan→pptx+evidence）两个子命令，是模板适配层。
 - `scripts/render_check.py`：导出 + 渲染 + 一致性校验，输出 `render_report.json`。
