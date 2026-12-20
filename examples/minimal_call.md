@@ -55,11 +55,15 @@ python /app/submission/scripts/build_deck.py build \
   --template /input/template.pptx --plan /app/work/plan.json \
   --out /app/output/deck.pptx --evidence /app/output/evidence_map.json
 
-# 6) 导出与渲染校验
+# 6) 导出与渲染校验（批量一致性/溢出估算/证据完整性一并校验）
 python /app/submission/scripts/render_check.py \
-  --pptx /app/output/deck.pptx --out-dir /app/output --work /app/work
+  --pptx /app/output/deck.pptx --out-dir /app/output --work /app/work \
+  --evidence /app/output/evidence_map.json
 
-# 7) 写 result.json（覆盖 output_contract 字段 + case_id，见 SKILL.md §10）
+# 7) 汇总 result.json（覆盖 output_contract 字段 + case_id，见 SKILL.md §10）
+python /app/submission/scripts/finalize.py \
+  --case /input/case.json --out-dir /app/output --work /app/work \
+  --plan /app/work/plan.json --template /app/work/template.json
 ```
 
 ## 示意输出（虚构）
