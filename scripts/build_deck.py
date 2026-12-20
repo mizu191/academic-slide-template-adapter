@@ -9,7 +9,7 @@
       剖析母版、版式、占位符、主题字体与主题色，并记录源文件 SHA-256。
 
   python build_deck.py extract --pptx <old.pptx> --out <old.json> --media-dir <dir>
-      提取起始稿的逐页文字、备注、图片与表格；图片落盘后可由 plan.json 引用。
+      提取起始稿的逐页文字、备注、图片、表格与原生图表；媒体落盘后可由 plan.json 引用。
 
   python build_deck.py build --template <t>.pptx --plan <plan.json> \
        --out <deck.pptx> --evidence <evidence_map.json>
@@ -34,6 +34,8 @@ try:
     from pptx.dml.color import RGBColor
     from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
     from pptx.enum.shapes import PP_PLACEHOLDER
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
 except Exception as e:  # pragma: no cover
     sys.stderr.write("FATAL: python-pptx 不可用: %s\n" % e)
     sys.exit(2)
@@ -241,8 +243,36 @@ def _layout_index_of(slide):
         return None
 
 
+def _data_hash(value):
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def extract_chart(shape):
+    """提取可编辑 category chart 的真实系列；不凭图片猜数。"""
+    try:
+        chart = shape.chart
+        categories = [str(c.label) for c in chart.plots[0].categories]
+        series = []
+        for ser in chart.series:
+            values = [None if v is None else float(v) for v in ser.values]
+            series.append({"name": str(ser.name), "values": values})
+        spec = {"status": "ok", "type": int(chart.chart_type),
+                "type_name": str(chart.chart_type), "categories": categories,
+                "series": series, "legend": bool(chart.has_legend)}
+        if chart.has_title:
+            spec["title"] = chart.chart_title.text_frame.text
+        if len(chart.plots) > 1:
+            spec["warning"] = "multi_plot_chart_requires_manual_review"
+        spec["data_sha256"] = _data_hash({"categories": categories, "series": series})
+        return spec
+    except Exception as exc:
+        return {"status": "unsupported", "error": str(exc),
+                "note": "该图表需回查内嵌工作簿或原始数据，不得凭图猜数"}
+
+
 def extract_deck(path, out_path, media_dir):
-    """提取起始稿的文字、备注、图片和表格，供模型逐页迁移；不修改原稿。"""
+    """提取起始稿的文字、备注、图片、表格和原生图表；不修改原稿。"""
     prs = Presentation(path)
     os.makedirs(media_dir, exist_ok=True)
     report = {"source": os.path.abspath(path), "source_sha256": file_sha256(path),
@@ -261,8 +291,11 @@ def extract_deck(path, out_path, media_dir):
                                        "rows": [[cell.text for cell in row.cells]
                                                 for row in sh.table.rows]})
             if getattr(sh, "has_chart", False):
-                item["charts"].append({"shape": sh.name,
-                                       "note": "图表需回查内嵌工作簿或原始数据，不得凭图猜数"})
+                chart_rec = extract_chart(sh)
+                chart_rec["shape"] = sh.name
+                chart_rec["box"] = {"left_in": emu(sh.left), "top_in": emu(sh.top),
+                                    "width_in": emu(sh.width), "height_in": emu(sh.height)}
+                item["charts"].append(chart_rec)
             if sh.shape_type == 13:  # PICTURE
                 rec = {"shape": sh.name, "left_in": emu(sh.left), "top_in": emu(sh.top),
                        "width_in": emu(sh.width), "height_in": emu(sh.height)}
@@ -509,6 +542,20 @@ def _add_caption(slide, x, y, w, h, caption):
         _set_run(run, CAPTION)
 
 
+def _picture_evidence(index, src, pic, iw, ih, w, h, caption, mode):
+    rec = {"index": index, "status": "ok", "src": os.path.abspath(src),
+           "source_sha256": file_sha256(src), "pixel_size": [iw, ih],
+           "placed_w_in": round(w, 3), "placed_h_in": round(h, 3),
+           "aspect": round(ih / iw, 4) if iw else None, "caption": caption,
+           "mode": mode}
+    try:
+        rec["embedded_sha256"] = hashlib.sha256(pic.image.blob).hexdigest()
+        rec["effective_dpi_x"] = round(iw / w, 1) if w else None
+    except Exception as exc:
+        rec["hash_warning"] = str(exc)
+    return rec
+
+
 def _place_single_in_placeholder(slide, fig, picture_ph):
     """单图 + 图片占位符：用 insert_picture 真正填充占位符再等比缩放。"""
     src = fig.get("src")
@@ -538,10 +585,7 @@ def _place_single_in_placeholder(slide, fig, picture_ph):
         pic.height = Inches(h)
         if caption:
             _add_caption(slide, bx, by + ch + 0.02, bw, cap_h, caption)
-        return [{"index": 0, "status": "ok", "src": os.path.abspath(src),
-                 "placed_w_in": round(w, 3), "placed_h_in": round(h, 3),
-                 "aspect": round(ih / iw, 4) if iw else None, "caption": caption,
-                 "mode": "placeholder"}]
+        return [_picture_evidence(0, src, pic, iw, ih, w, h, caption, "placeholder")]
     except Exception as e:
         return [{"index": 0, "status": "error", "src": src, "error": str(e)}]
 
@@ -561,8 +605,10 @@ def place_figures(slide, figures, box, picture_ph=None):
     if n == 0:
         return info
     gap = 0.2
-    cell_w = max(0.2, (bw - gap * (n - 1)) / n)
-    cell_h = max(0.2, bh)
+    cols = n if n <= 3 else 2
+    rows = int(math.ceil(n / float(cols)))
+    cell_w = max(0.2, (bw - gap * (cols - 1)) / cols)
+    cell_h = max(0.2, (bh - gap * (rows - 1)) / rows)
     for i, fig in enumerate(figures):
         src = fig.get("src")
         if not src or not os.path.exists(src):
@@ -575,21 +621,19 @@ def place_figures(slide, figures, box, picture_ph=None):
             cx, cy, cw, ch = (fb.get("left_in", bx), fb.get("top_in", by),
                               fb.get("width_in", cell_w), fb.get("height_in", cell_h))
         else:
-            cx, cy, cw, ch = bx + i * (cell_w + gap), by, cell_w, cell_h
-        ch -= cap_h
+            row, col = divmod(i, cols)
+            cx, cy, cw, ch = bx + col * (cell_w + gap), by + row * (cell_h + gap), cell_w, cell_h
+        ch = max(0.1, ch - cap_h)
         try:
             iw, ih = _img_size(src)
             w, h = _fit_into(iw, ih, cw, ch)
-            # 水平居中、顶部对齐：多图并排时图号基线一致，且不改变宽高比。
+            # 每个网格内水平居中、顶部对齐；4 图以上自动使用两列多行。
             pic = slide.shapes.add_picture(src, Inches(cx + (cw - w) / 2.0),
                                            Inches(cy),
                                            width=Inches(w), height=Inches(h))
             if caption:
                 _add_caption(slide, cx, cy + ch + 0.02, cw, cap_h, caption)
-            info.append({"index": i, "status": "ok", "src": os.path.abspath(src),
-                         "placed_w_in": round(w, 3), "placed_h_in": round(h, 3),
-                         "aspect": round(ih / iw, 4) if iw else None, "caption": caption,
-                         "mode": "grid"})
+            info.append(_picture_evidence(i, src, pic, iw, ih, w, h, caption, "grid"))
         except Exception as e:
             info.append({"index": i, "status": "error", "src": src, "error": str(e)})
     return info
@@ -635,8 +679,8 @@ def prepare_content_regions(slide, body_ph, has_bullets, has_visuals, explicit_b
     return body_ph, _resolve_figure_box(slide, sw_in, sh_in, has_bullets), actions
 
 
-def add_table(slide, spec, box):
-    """把 plan.table 建成真实可编辑表格，而非截图。"""
+def add_table(slide, spec, box, table_ph=None):
+    """把 plan.table 建成真实可编辑表格；可用时填充原生表格占位符。"""
     if not isinstance(spec, dict):
         return {"status": "error", "error": "table 必须是对象"}
     columns = [str(x) for x in (spec.get("columns") or [])]
@@ -654,8 +698,13 @@ def add_table(slide, spec, box):
     cap_h = 0.25 if caption else 0.0
     th = max(0.5, bh - cap_h)
     try:
-        shape = slide.shapes.add_table(len(rows) + 1, ncols, Inches(bx), Inches(by),
-                                       Inches(bw), Inches(th))
+        if table_ph is not None and hasattr(table_ph, "insert_table"):
+            shape = table_ph.insert_table(len(rows) + 1, ncols)
+            shape.left, shape.top = Inches(bx), Inches(by)
+            shape.width, shape.height = Inches(bw), Inches(th)
+        else:
+            shape = slide.shapes.add_table(len(rows) + 1, ncols, Inches(bx), Inches(by),
+                                           Inches(bw), Inches(th))
         table = shape.table
         size = float(spec.get("font_size_pt") or 12.0)
         size = max(10.0, min(16.0, size))
@@ -669,7 +718,9 @@ def add_table(slide, spec, box):
         if caption:
             _add_caption(slide, bx, by + th + 0.02, bw, cap_h, caption)
         info = {"status": "ok", "rows": len(rows), "columns": ncols,
-                "font_size_pt": size, "caption": caption, "editable": True}
+                "font_size_pt": size, "caption": caption, "editable": True,
+                "data_sha256": _data_hash({"columns": columns, "rows": rows}),
+                "mode": "placeholder" if table_ph is not None else "shape"}
         row_height = th / float(len(rows) + 1)
         if row_height < 0.28:
             info["warning"] = "dense_table"
@@ -677,6 +728,85 @@ def add_table(slide, spec, box):
         return info
     except Exception as e:
         return {"status": "error", "error": str(e)}
+
+
+def add_chart(slide, spec, box, chart_ph=None):
+    """按真实 categories/series 重建原生可编辑图表，支持原生图表占位符。"""
+    if not isinstance(spec, dict):
+        return {"status": "error", "error": "chart 必须是对象"}
+    categories = [str(x) for x in (spec.get("categories") or [])]
+    series = spec.get("series") or []
+    if not categories or not series:
+        return {"status": "error", "error": "chart 缺少 categories/series"}
+    clean_series = []
+    for ser in series:
+        if not isinstance(ser, dict) or not isinstance(ser.get("values"), list):
+            return {"status": "error", "error": "chart.series 每项必须含 values 数组"}
+        values = ser.get("values")
+        if len(values) != len(categories):
+            return {"status": "error", "error": "图表系列长度必须等于 categories 数量",
+                    "series": ser.get("name")}
+        clean_series.append({"name": str(ser.get("name") or "Series"),
+                             "values": [None if v is None else float(v) for v in values]})
+    try:
+        raw_type = spec.get("type", spec.get("type_name", "COLUMN_CLUSTERED"))
+        if isinstance(raw_type, str) and not raw_type.isdigit():
+            raw_type = raw_type.split()[0].upper()
+            chart_type = XL_CHART_TYPE[raw_type]
+        else:
+            chart_type = XL_CHART_TYPE(int(raw_type))
+        data = CategoryChartData()
+        data.categories = categories
+        for ser in clean_series:
+            data.add_series(ser["name"], ser["values"])
+        bx, by, bw, bh = box
+        caption = str(spec.get("caption") or "")
+        cap_h = 0.25 if caption else 0.0
+        ch = max(0.5, bh - cap_h)
+        if chart_ph is not None and hasattr(chart_ph, "insert_chart"):
+            shape = chart_ph.insert_chart(chart_type, data)
+            shape.left, shape.top = Inches(bx), Inches(by)
+            shape.width, shape.height = Inches(bw), Inches(ch)
+        else:
+            shape = slide.shapes.add_chart(chart_type, Inches(bx), Inches(by),
+                                           Inches(bw), Inches(ch), data)
+        chart = shape.chart
+        title = str(spec.get("title") or "")
+        chart.has_title = bool(title)
+        if title:
+            chart.chart_title.text_frame.text = title
+        chart.has_legend = bool(spec.get("legend", len(clean_series) > 1))
+        for axis_name, spec_key in (("category_axis", "x_axis_title"),
+                                    ("value_axis", "y_axis_title")):
+            axis_title = str(spec.get(spec_key) or "")
+            if axis_title:
+                try:
+                    axis = getattr(chart, axis_name)
+                    axis.has_title = True
+                    axis.axis_title.text_frame.text = axis_title
+                except Exception:
+                    pass
+        if caption:
+            _add_caption(slide, bx, by + ch + 0.02, bw, cap_h, caption)
+        return {"status": "ok", "editable": True, "type": int(chart_type),
+                "categories_count": len(categories), "series_count": len(clean_series),
+                "data_sha256": _data_hash({"categories": categories, "series": clean_series}),
+                "mode": "placeholder" if chart_ph is not None else "shape"}
+    except Exception as exc:
+        return {"status": "error", "error": str(exc)}
+
+
+def allocate_visual_boxes(box, has_figures, has_table, has_chart):
+    """把图组、表格、原生图表分配到不重叠的列。"""
+    groups = [name for name, enabled in (("figures", has_figures),
+                                         ("table", has_table), ("chart", has_chart)) if enabled]
+    if not groups:
+        return {}
+    bx, by, bw, bh = box
+    gap = 0.2
+    width = max(0.2, (bw - gap * (len(groups) - 1)) / len(groups))
+    return {name: (bx + i * (width + gap), by, width, bh)
+            for i, name in enumerate(groups)}
 
 
 def add_footer(slide, footer_text, page_num, show, sw_in, sh_in):
@@ -757,35 +887,57 @@ def build(plan, template_path, out_pptx, out_evidence):
         if not isinstance(bullets, list) or not isinstance(figures, list):
             raise ValueError("第 %d 页 bullets/figures 必须是数组或单个对象" % (i + 1))
         table_spec = spec.get("table")
+        chart_spec = spec.get("chart")
         has_table = table_spec is not None
+        has_chart = chart_spec is not None
         body_ph = find_body_placeholder(slide)
         explicit_box = spec.get("figure_box") or spec.get("visual_box")
-        if not explicit_box and isinstance(table_spec, dict):
-            explicit_box = table_spec.get("box")
         body_ph, visual_box, actions = prepare_content_regions(
-            slide, body_ph, bool(bullets), bool(figures or has_table), explicit_box, sw_in, sh_in)
+            slide, body_ph, bool(bullets), bool(figures or has_table or has_chart),
+            explicit_box, sw_in, sh_in)
         for action in actions:
             change_log.append({"page": i + 1, "action": action})
         _body_ph, overflows = write_body(slide, bullets, body_ph=body_ph)
 
-        pic_ph = find_placeholder(slide, PP_PLACEHOLDER.PICTURE)
-        figure_box, table_box = visual_box, visual_box
-        if figures and has_table:
-            # 同页两种视觉对象时上下分区，避免重叠；通常仍建议拆页。
-            bx, by, bw, bh = visual_box
-            th = max(0.6, bh * 0.48)
-            table_box = (bx, by, bw, th)
-            figure_box = (bx, by + th + 0.15, bw, max(0.5, bh - th - 0.15))
-            change_log.append({"page": i + 1, "action": "split_table_figure_regions"})
+        visual_boxes = allocate_visual_boxes(visual_box, bool(figures), has_table, has_chart)
+        if len(visual_boxes) > 1:
+            change_log.append({"page": i + 1, "action": "split_visual_groups",
+                               "groups": list(visual_boxes.keys())})
+            if figures and has_table:
+                change_log.append({"page": i + 1, "action": "split_table_figure_regions"})
+        single_visual = len(visual_boxes) == 1 and not explicit_box
+        pic_ph = find_placeholder(slide, PP_PLACEHOLDER.PICTURE) if single_visual and figures else None
+        table_ph = find_placeholder(slide, PP_PLACEHOLDER.TABLE) if single_visual and has_table else None
+        chart_ph = find_placeholder(slide, PP_PLACEHOLDER.CHART) if single_visual and has_chart else None
+        figure_box = visual_boxes.get("figures", visual_box)
+        table_box = visual_boxes.get("table", visual_box)
+        chart_box = visual_boxes.get("chart", visual_box)
+        if isinstance(table_spec, dict) and table_spec.get("box"):
+            b = table_spec["box"]
+            table_box = (b.get("left_in", table_box[0]), b.get("top_in", table_box[1]),
+                         b.get("width_in", table_box[2]), b.get("height_in", table_box[3]))
+        if isinstance(chart_spec, dict) and chart_spec.get("box"):
+            b = chart_spec["box"]
+            chart_box = (b.get("left_in", chart_box[0]), b.get("top_in", chart_box[1]),
+                         b.get("width_in", chart_box[2]), b.get("height_in", chart_box[3]))
         fig_info = place_figures(slide, figures, figure_box, picture_ph=pic_ph)
-        table_info = add_table(slide, table_spec, table_box) if has_table else None
+        table_info = add_table(slide, table_spec, table_box, table_ph=table_ph) if has_table else None
+        chart_info = add_chart(slide, chart_spec, chart_box, chart_ph=chart_ph) if has_chart else None
 
         notes_text = str(spec.get("notes", "") or "")
-        ev = spec.get("evidence", {}) or {}
-        anchor = ev.get("anchor", "")
-        src_ref = (ev.get("source") or {}).get("ref", "")
-        if src_ref:
-            notes_text = notes_text.rstrip() + "\n\n[证据] %s — %s" % (src_ref, anchor)
+        raw_evidence = spec.get("evidence_items", spec.get("evidence", [])) or []
+        if isinstance(raw_evidence, dict):
+            evidence_items = [raw_evidence]
+        elif isinstance(raw_evidence, list):
+            evidence_items = [e for e in raw_evidence if isinstance(e, dict)]
+        else:
+            evidence_items = []
+        for ev_item in evidence_items:
+            anchor = ev_item.get("anchor", "")
+            source_obj = ev_item.get("source") or {}
+            src_ref = source_obj.get("ref", "") if isinstance(source_obj, dict) else str(source_obj)
+            if src_ref:
+                notes_text = notes_text.rstrip() + "\n\n[证据] %s — %s" % (src_ref, anchor)
         try:
             slide.notes_slide.notes_text_frame.text = notes_text.strip()
         except Exception as e:
@@ -802,7 +954,9 @@ def build(plan, template_path, out_pptx, out_evidence):
             "claim": spec.get("claim", ""),
             "figures": fig_info,
             "table": table_info,
-            "evidence": ev,
+            "chart": chart_info,
+            "evidence": evidence_items[0] if len(evidence_items) == 1 else {},
+            "evidence_items": evidence_items,
         })
         if overflows:
             change_log.append({"page": i + 1, "action": "residual_overflow", "detail": overflows})
@@ -813,6 +967,8 @@ def build(plan, template_path, out_pptx, out_evidence):
             change_log.append({"page": i + 1, "action": "table_failed", "detail": table_info})
         elif table_info and table_info.get("warning"):
             change_log.append({"page": i + 1, "action": table_info["warning"], "detail": table_info})
+        if chart_info and chart_info.get("status") != "ok":
+            change_log.append({"page": i + 1, "action": "chart_failed", "detail": chart_info})
 
     prs.save(out_pptx)
     with open(out_evidence, "w", encoding="utf-8") as f:
