@@ -3,10 +3,13 @@
 """
 学术 PPT 模板适配层（build_deck.py）
 ====================================
-两个子命令：
+三个子命令：
 
   python build_deck.py inspect --pptx <template|deck>.pptx --out <dir>/template.json
-      剖析母版、版式、占位符、主题字体与主题色（模板剖析 / 旧稿内容提取共用）。
+      剖析母版、版式、占位符、主题字体与主题色，并记录源文件 SHA-256。
+
+  python build_deck.py extract --pptx <old.pptx> --out <old.json> --media-dir <dir>
+      提取起始稿的逐页文字、备注、图片与表格；图片落盘后可由 plan.json 引用。
 
   python build_deck.py build --template <t>.pptx --plan <plan.json> \
        --out <deck.pptx> --evidence <evidence_map.json>
@@ -18,10 +21,12 @@
 依赖：python-pptx、Pillow、lxml（评测环境 scientific-python 预装）。
 """
 import argparse
+import hashlib
 import json
 import math
 import os
 import sys
+import unicodedata
 
 try:
     from pptx import Presentation
@@ -29,7 +34,6 @@ try:
     from pptx.dml.color import RGBColor
     from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
     from pptx.enum.shapes import PP_PLACEHOLDER
-    from pptx.oxml.ns import qn
 except Exception as e:  # pragma: no cover
     sys.stderr.write("FATAL: python-pptx 不可用: %s\n" % e)
     sys.exit(2)
@@ -49,14 +53,12 @@ BODY_MIN = 14.0         # 正文硬下限，绝不突破
 SUB_MIN = 12.0          # 二级要点硬下限
 CAPTION = 11.0          # 图/表注记
 SOURCE = 8.0            # 来源行硬下限
+FOOTER_SIZE = 10.0      # 新增页脚/页码字号（保留模板占位符样式）
 TITLE_SLIDE_MAIN = 36.0
 TITLE_SLIDE_SUB = 16.0
 
 LINE_HEIGHT = 1.30      # 行高系数（保守）
-
-# 运行时上下文（build() 内设置）：plan 级字体回退 + 主题强调色
-CUR_FONTS = {}      # {"latin": ..., "ea": ...}，缺省继承主题，不覆盖
-CUR_ACCENT = None   # 主题 accent1 十六进制色，用于 "emphasize": true
+BODY_FRACTION_WITH_FIGURES = 0.42  # 图文同页时正文占内容区高度比例
 
 # 页型 -> 版式名关键词（小写包含匹配，顺序即优先级）
 LAYOUT_KEYS = [
@@ -84,15 +86,41 @@ def emu(v):
     return (v / 914400.0) if isinstance(v, (int, float)) else None
 
 
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def text_width_em(text):
+    """估算文本宽度（em）：CJK 全角约 1，西文约 0.52，避免英文被过度缩字。"""
+    width = 0.0
+    for ch in str(text):
+        if ch == "\t":
+            width += 2.0
+        elif ch.isspace():
+            width += 0.28
+        elif unicodedata.east_asian_width(ch) in ("W", "F"):
+            width += 1.0
+        elif ch.isupper():
+            width += 0.60
+        elif ch.isdigit():
+            width += 0.56
+        else:
+            width += 0.50
+    return width
+
+
 def estimate_lines(text, width_in, size_pt):
-    """保守估算文本折行数：中文按全角≈1em 计，混排加 5% 余量。"""
-    if not text:
+    """按混排宽度与可用版心保守估算折行数。"""
+    if not text or not width_in or not size_pt:
         return 0
-    char_w = size_pt / 72.0
-    per_line = max(1, int(width_in / char_w * 1.05))
+    capacity = max(1.0, width_in * 72.0 / size_pt)
     total = 0
     for seg in str(text).split("\n"):
-        total += max(1, math.ceil(len(seg) / per_line)) if seg else 1
+        total += max(1, int(math.ceil(text_width_em(seg) / capacity))) if seg else 1
     return total
 
 
@@ -156,6 +184,7 @@ def inspect_pptx(path, out_path):
     prs = Presentation(path)
     report = {
         "source": os.path.abspath(path),
+        "source_sha256": file_sha256(path),
         "slide_width_in": emu(prs.slide_width),
         "slide_height_in": emu(prs.slide_height),
         "slide_size": "%s x %s in" % (emu(prs.slide_width), emu(prs.slide_height)),
@@ -212,6 +241,53 @@ def _layout_index_of(slide):
         return None
 
 
+def extract_deck(path, out_path, media_dir):
+    """提取起始稿的文字、备注、图片和表格，供模型逐页迁移；不修改原稿。"""
+    prs = Presentation(path)
+    os.makedirs(media_dir, exist_ok=True)
+    report = {"source": os.path.abspath(path), "source_sha256": file_sha256(path),
+              "slide_size": "%s x %s in" % (emu(prs.slide_width), emu(prs.slide_height)),
+              "slides": [], "warnings": []}
+    for si, slide in enumerate(prs.slides, 1):
+        item = {"page": si, "layout": _layout_index_of(slide), "texts": [],
+                "pictures": [], "tables": [], "charts": [], "notes": ""}
+        for sj, sh in enumerate(slide.shapes, 1):
+            if sh.has_text_frame and sh.text_frame.text.strip():
+                item["texts"].append({"shape": sh.name, "text": sh.text_frame.text.strip(),
+                                      "left_in": emu(sh.left), "top_in": emu(sh.top),
+                                      "width_in": emu(sh.width), "height_in": emu(sh.height)})
+            if getattr(sh, "has_table", False):
+                item["tables"].append({"shape": sh.name,
+                                       "rows": [[cell.text for cell in row.cells]
+                                                for row in sh.table.rows]})
+            if getattr(sh, "has_chart", False):
+                item["charts"].append({"shape": sh.name,
+                                       "note": "图表需回查内嵌工作簿或原始数据，不得凭图猜数"})
+            if sh.shape_type == 13:  # PICTURE
+                rec = {"shape": sh.name, "left_in": emu(sh.left), "top_in": emu(sh.top),
+                       "width_in": emu(sh.width), "height_in": emu(sh.height)}
+                try:
+                    img = sh.image
+                    fn = "slide-%03d-shape-%03d.%s" % (si, sj, img.ext or "png")
+                    dest = os.path.join(media_dir, fn)
+                    with open(dest, "wb") as f:
+                        f.write(img.blob)
+                    rec.update({"src": os.path.abspath(dest), "pixel_size": list(img.size),
+                                "sha256": file_sha256(dest), "status": "ok"})
+                except Exception as e:
+                    rec.update({"status": "error", "error": str(e)})
+                item["pictures"].append(rec)
+        try:
+            if slide.has_notes_slide:
+                item["notes"] = slide.notes_slide.notes_text_frame.text.strip()
+        except Exception as e:
+            report["warnings"].append({"page": si, "warning": "notes_read_failed", "detail": str(e)})
+        report["slides"].append(item)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2)
+    print("extract ok -> %s (slides=%d, media=%s)" % (out_path, len(report["slides"]), media_dir))
+
+
 # ----------------------------------------------------------------------------
 # 版式匹配
 # ----------------------------------------------------------------------------
@@ -224,16 +300,25 @@ def _match_layout(layout, kind):
 
 
 def build_layout_map(prs, slide_types):
-    """为每种页型选一个版式 index。缺省回退到首个含标题占位符的版式。"""
+    """为每种页型选一个版式 index；通用内容页优先回退到标题+正文版式。"""
     layouts = list(prs.slide_masters[0].slide_layouts)
-    fallback = 0
-    title_layout = 0
+    content_fallback = None
+    title_fallback = None
     for i, lo in enumerate(layouts):
-        has_title = any(ph.placeholder_format.type == PP_PLACEHOLDER.TITLE
-                        or ph.placeholder_format.idx == 0 for ph in lo.placeholders)
-        if has_title and title_layout == 0:
-            title_layout = i
-    fallback = title_layout
+        types = {ph.placeholder_format.type for ph in lo.placeholders}
+        if content_fallback is None and PP_PLACEHOLDER.TITLE in types \
+                and types & {PP_PLACEHOLDER.BODY, PP_PLACEHOLDER.OBJECT}:
+            content_fallback = i
+        if title_fallback is None and PP_PLACEHOLDER.CENTER_TITLE in types:
+            title_fallback = i
+    if content_fallback is None:
+        # 无标题+正文版式时，退到普通 TITLE 版式，最后才使用封面。
+        for i, lo in enumerate(layouts):
+            if any(ph.placeholder_format.type == PP_PLACEHOLDER.TITLE for ph in lo.placeholders):
+                content_fallback = i
+                break
+    if content_fallback is None:
+        content_fallback = title_fallback if title_fallback is not None else 0
     mapping = {}
     for t in slide_types:
         chosen = None
@@ -241,8 +326,21 @@ def build_layout_map(prs, slide_types):
             if _match_layout(lo, t):
                 chosen = i
                 break
-        mapping[t] = chosen if chosen is not None else fallback
+        mapping[t] = chosen if chosen is not None else content_fallback
     return mapping, layouts
+
+
+def select_layout_index(spec, kind, layout_map, layouts):
+    """优先使用 plan 的 layout_hint（精确名优先，其次大小写无关包含）。"""
+    hint = str(spec.get("layout_hint") or "").strip()
+    if hint:
+        for i, layout in enumerate(layouts):
+            if (layout.name or "").strip().lower() == hint.lower():
+                return i, "hint_exact"
+        for i, layout in enumerate(layouts):
+            if hint.lower() in (layout.name or "").lower():
+                return i, "hint_partial"
+    return layout_map.get(kind, 0), "type_fallback" if hint else "type"
 
 
 def _ph(shape):
@@ -258,23 +356,30 @@ def find_placeholder(slide, ptype=None, idx=None):
     return None
 
 
+def find_body_placeholder(slide):
+    return (find_placeholder(slide, PP_PLACEHOLDER.BODY)
+            or find_placeholder(slide, PP_PLACEHOLDER.OBJECT)
+            or find_placeholder(slide, idx=1))
+
+
+def find_secondary_content_box(slide, body_ph):
+    """双栏版式使用正文的另一个内容占位符，避免图表与正文重叠。"""
+    for sh in slide.placeholders:
+        if body_ph is not None and sh == body_ph:
+            continue
+        try:
+            if sh.placeholder_format.type in (PP_PLACEHOLDER.OBJECT, PP_PLACEHOLDER.PICTURE,
+                                              PP_PLACEHOLDER.CHART, PP_PLACEHOLDER.TABLE):
+                return (emu(sh.left), emu(sh.top), emu(sh.width), emu(sh.height))
+        except Exception:
+            continue
+    return None
+
+
 # ----------------------------------------------------------------------------
 # 内容写入
 # ----------------------------------------------------------------------------
-def _set_ea(run, typeface):
-    """给 run 设置东亚字体（a:ea），处理中文字体回退。失败静默。"""
-    try:
-        rPr = run._r.get_or_add_rPr()
-        ea = rPr.find(qn('a:ea'))
-        if ea is None:
-            ea = rPr.makeelement(qn('a:ea'), {})
-            rPr.append(ea)
-        ea.set('typeface', typeface)
-    except Exception:
-        pass
-
-
-def _set_run(run, size, bold=False, color=None, name=None, ea=None):
+def _set_run(run, size, bold=False, color=None, name=None):
     run.font.size = Pt(size)
     run.font.bold = bold
     if color:
@@ -282,18 +387,16 @@ def _set_run(run, size, bold=False, color=None, name=None, ea=None):
             run.font.color.rgb = RGBColor.from_string(color.lstrip("#"))
         except Exception:
             pass
-    latin = name or CUR_FONTS.get("latin")
-    eaf = ea or CUR_FONTS.get("ea")
-    if latin:  # 仅在需要显式字体回退时设置，缺省继承主题
-        run.font.name = latin
-    if eaf:
-        _set_ea(run, eaf)
+    if name:  # 仅在需要显式回退字体时设置
+        run.font.name = name
 
 
-def write_title(slide, text, kind):
-    ph = find_placeholder(slide, PP_PLACEHOLDER.TITLE) or find_placeholder(slide, idx=0)
+def write_title(slide, text, kind, title_ph=None, sw_in=10.0):
+    ph = title_ph or find_placeholder(slide, PP_PLACEHOLDER.TITLE) or find_placeholder(slide, idx=0)
     if ph is None:
-        return None
+        # 缺失占位符时的显式替代形状；调用方会记录 change_log。
+        ph = slide.shapes.add_textbox(Inches(0.5), Inches(0.3),
+                                      Inches(max(1.0, sw_in - 1.0)), Inches(0.9))
     tf = ph.text_frame
     tf.word_wrap = True
     tf.clear()
@@ -315,10 +418,19 @@ def write_title(slide, text, kind):
     return ph
 
 
-def write_body(slide, bullets, title_shape=None):
-    ph = find_placeholder(slide, PP_PLACEHOLDER.BODY) or find_placeholder(slide, idx=1)
+def _bullet_level(bullet):
+    try:
+        return max(0, int(bullet.get("level", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def write_body(slide, bullets, title_shape=None, body_ph=None):
+    ph = body_ph or find_body_placeholder(slide)
     if ph is None:
         return None, []
+    bullets = [{"level": 0, "text": b} if isinstance(b, str) else b for b in bullets]
+    bullets = [b for b in bullets if isinstance(b, dict)]
     tf = ph.text_frame
     tf.word_wrap = True
     tf.clear()
@@ -326,14 +438,15 @@ def write_body(slide, bullets, title_shape=None):
     height_in = emu(ph.height) or 4.0
 
     size = BODY_DEFAULT
-    # 溢出阶梯：降字号至硬下限
+    total_h = 0.0
+    # 溢出阶梯：降字号至硬下限；仍溢出则如实返回，交给模型精简或拆页。
     for attempt in range(8):
         total_h = 0.0
         for b in bullets:
-            lvl = b.get("level", 0)
+            lvl = _bullet_level(b)
             s = size - (2.0 if lvl >= 1 else 0.0)
             s = max(s, SUB_MIN if lvl >= 1 else BODY_MIN)
-            total_h += est_height(b.get("text", ""), width_in, s)
+            total_h += est_height(b.get("text", ""), width_in, s) + 0.06
         if total_h <= height_in * 0.98:
             break
         size -= 1.0
@@ -342,19 +455,23 @@ def write_body(slide, bullets, title_shape=None):
             break
 
     overflows = []
+    if bullets and total_h > height_in * 0.98:
+        overflows.append({"estimated_height_in": round(total_h, 3),
+                          "available_height_in": round(height_in, 3),
+                          "font_size_pt": size, "action": "精简要点或拆页后重建"})
+
     first = True
     for b in bullets:
-        lvl = b.get("level", 0)
+        lvl = max(0, int(b.get("level", 0) or 0))
         s = size - (2.0 if lvl >= 1 else 0.0)
         s = max(s, SUB_MIN if lvl >= 1 else BODY_MIN)
         p = tf.paragraphs[0] if first else tf.add_paragraph()
         first = False
-        p.text = b.get("text", "")
-        p.level = lvl
-        color = b.get("color") or (CUR_ACCENT if b.get("emphasize") else None)
+        p.text = str(b.get("text", ""))
+        p.level = min(lvl, 4)
         for run in p.runs:
             _set_run(run, s, bold=bool(b.get("bold")),
-                     color=color, name=b.get("font"), ea=b.get("font_ea"))
+                     color=b.get("color"), name=b.get("font"))
     return ph, overflows
 
 
@@ -371,7 +488,9 @@ def _img_size(src):
 
 def _fit_into(iw, ih, cw, ch):
     """容器内等比缩放，返回 (w_in, h_in)，绝不拉伸。"""
+    cw, ch = max(0.1, cw), max(0.1, ch)
     ratio = ih / iw if iw else 0.75
+    ratio = ratio if ratio > 0 else 0.75
     w, h = cw, cw * ratio
     if h > ch:
         h, w = ch, ch / ratio
@@ -380,6 +499,7 @@ def _fit_into(iw, ih, cw, ch):
 
 def _add_caption(slide, x, y, w, h, caption):
     cap = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
+    cap.name = "Visual Caption"
     tf = cap.text_frame
     tf.word_wrap = True
     p = tf.paragraphs[0]
@@ -403,6 +523,12 @@ def _place_single_in_placeholder(slide, fig, picture_ph):
             pic = picture_ph.insert_picture(src)
         else:
             pic = slide.shapes.add_picture(src, picture_ph.left, picture_ph.top)
+        # insert_picture 可能为填满占位符而裁切；重置裁切后再等比适配完整图像。
+        for attr in ("crop_left", "crop_right", "crop_top", "crop_bottom"):
+            try:
+                setattr(pic, attr, 0.0)
+            except Exception:
+                pass
         iw, ih = _img_size(src)
         cw, ch = bw, bh - cap_h
         w, h = _fit_into(iw, ih, cw, ch)
@@ -429,10 +555,14 @@ def place_figures(slide, figures, box, picture_ph=None):
         return _place_single_in_placeholder(slide, figures[0], picture_ph)
 
     bx, by, bw, bh = box
+    figures = [{"src": f} if isinstance(f, str) else f for f in figures]
+    figures = [f for f in figures if isinstance(f, dict)]
     n = len(figures)
+    if n == 0:
+        return info
     gap = 0.2
-    cell_w = (bw - gap * (n - 1)) / n
-    cell_h = bh
+    cell_w = max(0.2, (bw - gap * (n - 1)) / n)
+    cell_h = max(0.2, bh)
     for i, fig in enumerate(figures):
         src = fig.get("src")
         if not src or not os.path.exists(src):
@@ -450,7 +580,7 @@ def place_figures(slide, figures, box, picture_ph=None):
         try:
             iw, ih = _img_size(src)
             w, h = _fit_into(iw, ih, cw, ch)
-            # 水平居中、顶部对齐（多图并排时等高对齐，caption 位置一致）
+            # 水平居中、顶部对齐：多图并排时图号基线一致，且不改变宽高比。
             pic = slide.shapes.add_picture(src, Inches(cx + (cw - w) / 2.0),
                                            Inches(cy),
                                            width=Inches(w), height=Inches(h))
@@ -467,12 +597,86 @@ def place_figures(slide, figures, box, picture_ph=None):
 
 def _resolve_figure_box(slide, sw_in, sh_in, has_bullets):
     """默认图表容器：正文/内容占位符区域；无正文则标题下方区域。"""
-    body = find_placeholder(slide, PP_PLACEHOLDER.BODY) or find_placeholder(slide, idx=1)
+    body = find_body_placeholder(slide)
     if body is not None:
         return (emu(body.left), emu(body.top), emu(body.width), emu(body.height))
     title = find_placeholder(slide, PP_PLACEHOLDER.TITLE) or find_placeholder(slide, idx=0)
     top = (emu(title.top) + emu(title.height) + 0.15) if title is not None else 1.4
     return (0.6, top, sw_in - 1.2, max(1.0, sh_in - top - 0.6))
+
+
+def prepare_content_regions(slide, body_ph, has_bullets, has_visuals, explicit_box,
+                            sw_in, sh_in):
+    """返回 (body_ph, visual_box, actions)。同页图文自动分区，禁止默认重叠。"""
+    actions = []
+    if body_ph is None and has_bullets:
+        title = find_placeholder(slide, PP_PLACEHOLDER.TITLE) or find_placeholder(slide, idx=0)
+        top = (emu(title.top) + emu(title.height) + 0.15) if title is not None else 1.4
+        body_ph = slide.shapes.add_textbox(Inches(0.6), Inches(top),
+                                           Inches(sw_in - 1.2), Inches(max(1.0, sh_in - top - 0.7)))
+        actions.append("body_placeholder_substituted")
+    if explicit_box:
+        box = (explicit_box.get("left_in", 0.6), explicit_box.get("top_in", 1.4),
+               explicit_box.get("width_in", sw_in - 1.2), explicit_box.get("height_in", 4.0))
+        return body_ph, box, actions
+    if has_visuals and body_ph is not None:
+        secondary = find_secondary_content_box(slide, body_ph) if has_bullets else None
+        if secondary is not None:
+            return body_ph, secondary, actions
+        bx, by, bw, bh = (emu(body_ph.left), emu(body_ph.top),
+                          emu(body_ph.width), emu(body_ph.height))
+        if has_bullets:
+            body_h = max(0.7, bh * BODY_FRACTION_WITH_FIGURES)
+            body_ph.height = Inches(body_h)
+            box = (bx, by + body_h + 0.18, bw, max(0.5, bh - body_h - 0.18))
+            actions.append("split_body_visual_regions")
+            return body_ph, box, actions
+        return body_ph, (bx, by, bw, bh), actions
+    return body_ph, _resolve_figure_box(slide, sw_in, sh_in, has_bullets), actions
+
+
+def add_table(slide, spec, box):
+    """把 plan.table 建成真实可编辑表格，而非截图。"""
+    if not isinstance(spec, dict):
+        return {"status": "error", "error": "table 必须是对象"}
+    columns = [str(x) for x in (spec.get("columns") or [])]
+    raw_rows = spec.get("rows") or []
+    if any(not isinstance(row, list) for row in raw_rows):
+        return {"status": "error", "error": "table.rows 的每一行都必须是数组"}
+    rows = [["" if v is None else str(v) for v in row] for row in raw_rows]
+    ncols = max([len(columns)] + [len(r) for r in rows] + [0])
+    if ncols <= 0 or (not columns and not rows):
+        return {"status": "error", "error": "表格缺少 columns/rows"}
+    columns = (columns + [""] * ncols)[:ncols]
+    rows = [(r + [""] * ncols)[:ncols] for r in rows]
+    bx, by, bw, bh = box
+    caption = str(spec.get("caption") or "")
+    cap_h = 0.25 if caption else 0.0
+    th = max(0.5, bh - cap_h)
+    try:
+        shape = slide.shapes.add_table(len(rows) + 1, ncols, Inches(bx), Inches(by),
+                                       Inches(bw), Inches(th))
+        table = shape.table
+        size = float(spec.get("font_size_pt") or 12.0)
+        size = max(10.0, min(16.0, size))
+        for ri, values in enumerate([columns] + rows):
+            for ci, value in enumerate(values):
+                cell = table.cell(ri, ci)
+                cell.text = value
+                for p in cell.text_frame.paragraphs:
+                    for run in p.runs:
+                        _set_run(run, size, bold=(ri == 0))
+        if caption:
+            _add_caption(slide, bx, by + th + 0.02, bw, cap_h, caption)
+        info = {"status": "ok", "rows": len(rows), "columns": ncols,
+                "font_size_pt": size, "caption": caption, "editable": True}
+        row_height = th / float(len(rows) + 1)
+        if row_height < 0.28:
+            info["warning"] = "dense_table"
+            info["row_height_in"] = round(row_height, 3)
+        return info
+    except Exception as e:
+        return {"status": "error", "error": str(e)}
 
 
 def add_footer(slide, footer_text, page_num, show, sw_in, sh_in):
@@ -485,85 +689,105 @@ def add_footer(slide, footer_text, page_num, show, sw_in, sh_in):
         if fp is not None:
             fp.text_frame.clear()
             fp.text_frame.paragraphs[0].text = footer_text
-            for run in fp.text_frame.paragraphs[0].runs:
-                _set_run(run, SOURCE)
         else:
             tb = slide.shapes.add_textbox(Inches(0.5), Inches(sh_in - 0.55),
                                           Inches(max(2.0, sw_in - 2.0)), Inches(0.35))
+            tb.name = "Footer Text"
             tb.text_frame.paragraphs[0].text = footer_text
             for run in tb.text_frame.paragraphs[0].runs:
-                _set_run(run, SOURCE)
+                _set_run(run, FOOTER_SIZE)
     # 页码（独立处理）
     sp = find_placeholder(slide, PP_PLACEHOLDER.SLIDE_NUMBER)
     if sp is not None:
         sp.text_frame.clear()
         sp.text_frame.paragraphs[0].text = str(page_num)
-        for run in sp.text_frame.paragraphs[0].runs:
-            _set_run(run, SOURCE)
     else:
         tb2 = slide.shapes.add_textbox(Inches(sw_in - 1.0), Inches(sh_in - 0.55),
                                        Inches(0.6), Inches(0.35))
+        tb2.name = "Page Number"
         tb2.text_frame.paragraphs[0].text = str(page_num)
         for run in tb2.text_frame.paragraphs[0].runs:
-            _set_run(run, SOURCE)
+            _set_run(run, FOOTER_SIZE)
 
 
 # ----------------------------------------------------------------------------
 # 构建主流程
 # ----------------------------------------------------------------------------
 def build(plan, template_path, out_pptx, out_evidence):
-    global CUR_FONTS, CUR_ACCENT
     prs = Presentation(template_path)
     slides = plan.get("slides", [])
+    if not isinstance(slides, list):
+        raise ValueError("plan.slides 必须是数组")
+    expected = plan.get("slide_count")
+    if isinstance(expected, int) and expected != len(slides):
+        raise ValueError("plan.slide_count=%s，但 slides 实际为 %d 页" % (expected, len(slides)))
     slide_types = sorted({s.get("type", "content") for s in slides})
     layout_map, layouts = build_layout_map(prs, slide_types)
+    if not layouts:
+        raise ValueError("目标模板不含可用版式")
     footer_text = plan.get("footer", "")
-    # 运行时上下文：plan 级字体回退（缺省继承主题） + 主题强调色
-    CUR_FONTS = dict(plan.get("fonts", {}) or {})
-    try:
-        th = _parse_theme(prs.slide_masters[0])
-        CUR_ACCENT = th.get("colors", {}).get("accent1")
-    except Exception:
-        CUR_ACCENT = None
+    sw_in = emu(prs.slide_width) or 13.333
+    sh_in = emu(prs.slide_height) or 7.5
 
     evidence = []
     change_log = []
     for i, spec in enumerate(slides):
+        if not isinstance(spec, dict):
+            raise ValueError("第 %d 页 plan 项必须是对象" % (i + 1))
         kind = spec.get("type", "content")
-        li = layout_map.get(kind, 0)
+        li, selection = select_layout_index(spec, kind, layout_map, layouts)
         layout = layouts[li]
+        if selection == "type_fallback":
+            change_log.append({"page": i + 1, "action": "layout_hint_not_matched",
+                               "detail": str(spec.get("layout_hint"))})
         slide = prs.slides.add_slide(layout)
 
-        title_shape = write_title(slide, spec.get("title", ""), kind)
+        title_ph = find_placeholder(slide, PP_PLACEHOLDER.TITLE) or find_placeholder(slide, idx=0)
+        if title_ph is None:
+            change_log.append({"page": i + 1, "action": "title_placeholder_substituted",
+                               "detail": "版式无标题占位符，已用显式替代形状"})
+        write_title(slide, str(spec.get("title", "")), kind, title_ph=title_ph, sw_in=sw_in)
+
         bullets = spec.get("bullets", []) or []
-        _body_ph, overflows = write_body(slide, bullets, title_shape)
-        if bullets and _body_ph is None:
-            change_log.append({"page": i + 1, "action": "bullets_dropped_no_body_placeholder",
-                               "detail": "版式 %s 无正文占位符，%d 条要点被丢弃" % (layout.name, len(bullets))})
-
         figures = spec.get("figures", []) or []
-        pic_ph = find_placeholder(slide, PP_PLACEHOLDER.PICTURE)
-        sw_in = emu(prs.slide_width) or 13.333
-        sh_in = emu(prs.slide_height) or 7.5
-        fb = spec.get("figure_box")
-        if fb:
-            box = (fb.get("left_in", 0.6), fb.get("top_in", 1.4),
-                   fb.get("width_in", sw_in - 1.2), fb.get("height_in", 4.0))
-        else:
-            box = _resolve_figure_box(slide, sw_in, sh_in, bool(bullets))
-        if bullets and figures and not fb and pic_ph is None:
-            change_log.append({"page": i + 1, "action": "figure_may_overlap_body",
-                               "detail": "同页既有要点又有图且未指定 figure_box"})
-        fig_info = place_figures(slide, figures, box, picture_ph=pic_ph)
+        if isinstance(bullets, (str, dict)):
+            bullets = [bullets]
+        if isinstance(figures, (str, dict)):
+            figures = [figures]
+        if not isinstance(bullets, list) or not isinstance(figures, list):
+            raise ValueError("第 %d 页 bullets/figures 必须是数组或单个对象" % (i + 1))
+        table_spec = spec.get("table")
+        has_table = table_spec is not None
+        body_ph = find_body_placeholder(slide)
+        explicit_box = spec.get("figure_box") or spec.get("visual_box")
+        if not explicit_box and isinstance(table_spec, dict):
+            explicit_box = table_spec.get("box")
+        body_ph, visual_box, actions = prepare_content_regions(
+            slide, body_ph, bool(bullets), bool(figures or has_table), explicit_box, sw_in, sh_in)
+        for action in actions:
+            change_log.append({"page": i + 1, "action": action})
+        _body_ph, overflows = write_body(slide, bullets, body_ph=body_ph)
 
-        notes_text = spec.get("notes", "")
+        pic_ph = find_placeholder(slide, PP_PLACEHOLDER.PICTURE)
+        figure_box, table_box = visual_box, visual_box
+        if figures and has_table:
+            # 同页两种视觉对象时上下分区，避免重叠；通常仍建议拆页。
+            bx, by, bw, bh = visual_box
+            th = max(0.6, bh * 0.48)
+            table_box = (bx, by, bw, th)
+            figure_box = (bx, by + th + 0.15, bw, max(0.5, bh - th - 0.15))
+            change_log.append({"page": i + 1, "action": "split_table_figure_regions"})
+        fig_info = place_figures(slide, figures, figure_box, picture_ph=pic_ph)
+        table_info = add_table(slide, table_spec, table_box) if has_table else None
+
+        notes_text = str(spec.get("notes", "") or "")
         ev = spec.get("evidence", {}) or {}
         anchor = ev.get("anchor", "")
         src_ref = (ev.get("source") or {}).get("ref", "")
-        if notes_text and src_ref:
+        if src_ref:
             notes_text = notes_text.rstrip() + "\n\n[证据] %s — %s" % (src_ref, anchor)
         try:
-            slide.notes_slide.notes_text_frame.text = notes_text
+            slide.notes_slide.notes_text_frame.text = notes_text.strip()
         except Exception as e:
             change_log.append({"page": i + 1, "action": "notes_failed", "detail": str(e)})
 
@@ -573,14 +797,22 @@ def build(plan, template_path, out_pptx, out_evidence):
         evidence.append({
             "page": i + 1,
             "type": kind,
-            "layout": {"index": li, "name": layout.name},
+            "layout": {"index": li, "name": layout.name, "selection": selection},
             "title": spec.get("title", ""),
             "claim": spec.get("claim", ""),
             "figures": fig_info,
+            "table": table_info,
             "evidence": ev,
         })
         if overflows:
-            change_log.append({"page": i + 1, "action": "overflow", "detail": overflows})
+            change_log.append({"page": i + 1, "action": "residual_overflow", "detail": overflows})
+        if bullets and _body_ph is None:
+            change_log.append({"page": i + 1, "action": "bullets_not_written",
+                               "detail": "正文区域创建失败，必须回修"})
+        if table_info and table_info.get("status") != "ok":
+            change_log.append({"page": i + 1, "action": "table_failed", "detail": table_info})
+        elif table_info and table_info.get("warning"):
+            change_log.append({"page": i + 1, "action": table_info["warning"], "detail": table_info})
 
     prs.save(out_pptx)
     with open(out_evidence, "w", encoding="utf-8") as f:
@@ -588,9 +820,9 @@ def build(plan, template_path, out_pptx, out_evidence):
             "case_id": plan.get("case_id"),
             "title": plan.get("title"),
             "footer": footer_text,
-            "slide_size": "%s x %s in" % (emu(prs.slide_width), emu(prs.slide_height)),
-            "fonts": dict(CUR_FONTS),
-            "accent": CUR_ACCENT,
+            "template": os.path.abspath(template_path),
+            "template_sha256": file_sha256(template_path),
+            "slide_size": "%s x %s in" % (sw_in, sh_in),
             "layout_map": {k: {"index": v, "name": layouts[v].name} for k, v in layout_map.items()},
             "slides": evidence,
             "change_log": change_log,
@@ -615,9 +847,16 @@ def main():
     p2.add_argument("--out", required=True)
     p2.add_argument("--evidence", required=True)
 
+    p3 = sub.add_parser("extract", help="提取起始稿文字/图片/表格/备注")
+    p3.add_argument("--pptx", required=True)
+    p3.add_argument("--out", required=True)
+    p3.add_argument("--media-dir", required=True)
+
     a = ap.parse_args()
     if a.cmd == "inspect":
         inspect_pptx(a.pptx, a.out)
+    elif a.cmd == "extract":
+        extract_deck(a.pptx, a.out, a.media_dir)
     elif a.cmd == "build":
         with open(a.plan, "r", encoding="utf-8") as f:
             plan = json.load(f)
