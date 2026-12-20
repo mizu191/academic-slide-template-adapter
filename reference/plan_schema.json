@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Academic slide adaptation plan v4",
+  "type": "object",
+  "required": ["case_id", "slides", "result_fields"],
+  "properties": {
+    "case_id": {"type": "string"},
+    "title": {"type": "string"},
+    "slide_count": {"type": ["integer", "string", "null"]},
+    "audience": {"type": ["string", "null"]},
+    "duration_min": {"type": ["number", "string", "null"]},
+    "footer": {"type": "string"},
+    "slides": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/slide"}
+    },
+    "result_fields": {
+      "type": "object",
+      "description": "原始 output_contract 中非标准字段的显式值；不得按字段名猜值。标准字段由流水线从真实产物生成。"
+    },
+    "uncertainty": {"type": "object"},
+    "status_override": {"enum": [null, "partial"]}
+  },
+  "$defs": {
+    "source": {
+      "type": "object",
+      "required": ["ref"],
+      "properties": {
+        "kind": {"type": "string"},
+        "ref": {"type": "string", "description": "实际文件名 + 章节/图/表/起始稿页"},
+        "path": {"type": "string"},
+        "page": {"type": ["integer", "null"]}
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "required": ["source", "anchor", "uncertainty"],
+      "properties": {
+        "source": {"$ref": "#/$defs/source"},
+        "anchor": {"type": "string", "description": "可在源文本中检索的原文短句、数字或表格行"},
+        "uncertainty": {"enum": ["low", "medium", "high"]},
+        "supports": {"type": "string", "description": "该来源支持的本页具体主张"}
+      }
+    },
+    "box": {
+      "type": "object",
+      "properties": {
+        "left_in": {"type": "number"},
+        "top_in": {"type": "number"},
+        "width_in": {"type": "number"},
+        "height_in": {"type": "number"}
+      }
+    },
+    "figure": {
+      "type": "object",
+      "required": ["src"],
+      "properties": {
+        "src": {"type": "string"},
+        "caption": {"type": "string"},
+        "box": {"$ref": "#/$defs/box"}
+      }
+    },
+    "table": {
+      "type": "object",
+      "required": ["columns", "rows"],
+      "properties": {
+        "columns": {"type": "array", "items": {"type": ["string", "number"]}},
+        "rows": {"type": "array", "items": {"type": "array"}},
+        "caption": {"type": "string"},
+        "font_size_pt": {"type": "number", "minimum": 10, "maximum": 16},
+        "box": {"$ref": "#/$defs/box"}
+      }
+    },
+    "series": {
+      "type": "object",
+      "required": ["name", "values"],
+      "properties": {
+        "name": {"type": "string"},
+        "values": {"type": "array", "items": {"type": ["number", "null"]}}
+      }
+    },
+    "chart": {
+      "type": "object",
+      "required": ["categories", "series"],
+      "properties": {
+        "type": {"type": ["integer", "string"]},
+        "type_name": {"type": "string"},
+        "categories": {"type": "array", "items": {"type": ["string", "number"]}},
+        "series": {"type": "array", "items": {"$ref": "#/$defs/series"}},
+        "title": {"type": "string"},
+        "legend": {"type": "boolean"},
+        "x_axis_title": {"type": "string"},
+        "y_axis_title": {"type": "string"},
+        "caption": {"type": "string"},
+        "box": {"$ref": "#/$defs/box"}
+      }
+    },
+    "slide": {
+      "type": "object",
+      "required": ["type", "title", "notes"],
+      "properties": {
+        "type": {"enum": ["title", "motivation", "methods", "results", "limitation", "conclusion", "section", "two_content", "picture_caption", "title_only", "blank", "content", "thank_you"]},
+        "layout_hint": {"type": "string"},
+        "title": {"type": "string"},
+        "claim": {"type": "string"},
+        "bullets": {"type": "array", "items": {"type": ["string", "object"]}},
+        "figures": {"type": "array", "items": {"$ref": "#/$defs/figure"}},
+        "table": {"$ref": "#/$defs/table"},
+        "chart": {"$ref": "#/$defs/chart"},
+        "visual_box": {"$ref": "#/$defs/box"},
+        "notes": {"type": "string"},
+        "evidence": {"$ref": "#/$defs/evidence"},
+        "evidence_items": {"type": "array", "items": {"$ref": "#/$defs/evidence"}}
+      }
+    }
+  }
+}
