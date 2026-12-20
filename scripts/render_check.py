@@ -7,7 +7,7 @@
 
 用法：
   python render_check.py --pptx /app/output/deck.pptx \
-      --out-dir /app/output --work /app/work
+      --out-dir /app/output --work /app/work --plan /app/work/plan.json
 
 校验项：
   1. 文件完整性：pptx 是合法 zip 且能被 python-pptx 打开，页数正确。
@@ -17,7 +17,7 @@
   5. 字体：pptx 引用的字体 vs fc-list 可用字体（缺失即字体替换风险）。
   6. 溢出：逐页 PNG 文本越界的保守检测（以模型目检为准，此为辅助信号）。
 
-依赖：soffice、pdftoppm、pdftotext、fc-list（评测环境预装），python-pptx、Pillow。
+依赖：soffice、pdftoppm、pdftotext、pdfinfo、pdffonts、pdfimages、fc-list，python-pptx、Pillow。
 所有检查都是“证据”，非满分判定；不达标项写入 report 供回修，不静默忽略。
 """
 import argparse
@@ -53,11 +53,38 @@ def norm(s):
     return re.sub(r"\s+", "", s or "").lower()
 
 
+def displayed_fragments(spec):
+    """只核对实际显示在幻灯片上的文本；claim/notes/来源不强制出现在 PDF。"""
+    fragments = []
+    for bullet in spec.get("bullets") or []:
+        if isinstance(bullet, str):
+            fragments.append(bullet)
+        elif isinstance(bullet, dict):
+            fragments.append(str(bullet.get("text") or ""))
+    for fig in spec.get("figures") or []:
+        if isinstance(fig, dict) and fig.get("caption"):
+            fragments.append(str(fig["caption"]))
+    table = spec.get("table") or {}
+    if isinstance(table, dict):
+        fragments.extend(str(x) for x in table.get("columns") or [])
+        for row in table.get("rows") or []:
+            if isinstance(row, list):
+                fragments.extend("" if x is None else str(x) for x in row)
+        if table.get("caption"):
+            fragments.append(str(table["caption"]))
+    chart = spec.get("chart") or {}
+    if isinstance(chart, dict) and chart.get("caption"):
+        # 原生 chart 内部文字可能被导出为矢量路径；仅强制核对外部 caption。
+        fragments.append(str(chart["caption"]))
+    return [x for x in fragments if len(norm(x)) >= 2]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pptx", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--work", default="/tmp")
+    ap.add_argument("--plan", help="可选：逐页核对实际显示的要点、表格与图注")
     a = ap.parse_args()
 
     os.makedirs(a.out_dir, exist_ok=True)
@@ -113,6 +140,14 @@ def main():
     except Exception as e:
         report["warnings"].append("pptx 文本/字体提取失败: %s" % e)
 
+    plan_slides = []
+    if a.plan:
+        try:
+            with open(a.plan, "r", encoding="utf-8") as f:
+                plan_slides = (json.load(f).get("slides") or [])
+        except Exception as e:
+            report["warnings"].append("plan 读取失败，未做逐页显示文本核对: %s" % e)
+
     # 2. 导出 PDF
     rc, so, se = run(["soffice", "--headless", "--convert-to", "pdf",
                       "--outdir", a.out_dir, a.pptx])
@@ -150,21 +185,57 @@ def main():
                     pass
         report["checks"]["png_nonblank"] = {"pass": len(blank) == 0, "blank": blank}
 
-        # 4. 内容比对（标题）
-        rc3, pdftext, _ = run(["pdftotext", "-layout", pdf,
-                               os.path.join(a.work, base + ".pdf.txt")])
+        # 4. 逐页内容比对。pdftotext 指定输出文件时 stdout 为空，必须读取实际文件。
+        text_path = os.path.join(a.work, base + ".pdf.txt")
+        rc3, text_stdout, text_err = run(["pdftotext", "-layout", pdf, text_path])
+        if os.path.exists(text_path):
+            with open(text_path, "r", encoding="utf-8", errors="replace") as f:
+                pdftext = f.read()
+        else:
+            pdftext = text_stdout
+        pages = pdftext.split("\f")
+        if pages and not pages[-1].strip():
+            pages = pages[:-1]
+        info_rc, pdfinfo, _ = run(["pdfinfo", pdf])
+        match = re.search(r"^Pages:\s+(\d+)", pdfinfo or "", re.M)
+        actual_pdf_pages = int(match.group(1)) if match else len(pages)
+        report["checks"]["pdf_page_count"] = {
+            "pass": rc3 == 0 and actual_pdf_pages == slide_count,
+            "expected": slide_count, "actual": actual_pdf_pages,
+            "pdfinfo_exit": info_rc, "pdftotext_exit": rc3,
+            "stderr_tail": (text_err or "")[-400:]}
         missing = []
-        for i, t in enumerate(titles):
-            if t and norm(t) not in norm(pdftext):
-                missing.append({"page": i + 1, "title": t[:60]})
+        for i, title in enumerate(titles):
+            page_text = pages[i] if i < len(pages) else ""
+            if title and norm(title) not in norm(page_text):
+                missing.append({"page": i + 1, "title": title[:60]})
         report["checks"]["title_in_pdf"] = {
             "pass": rc3 == 0 and not missing, "missing": missing,
-            "checked": len([t for t in titles if t]),
-        }
+            "checked": len([t for t in titles if t]), "scope": "per_page"}
+        if plan_slides:
+            missing_fragments = []
+            for i, spec in enumerate(plan_slides):
+                page_text = norm(pages[i] if i < len(pages) else "")
+                for fragment in displayed_fragments(spec):
+                    if norm(fragment) not in page_text:
+                        missing_fragments.append({"page": i + 1, "text": fragment[:100]})
+            report["checks"]["slide_text_fidelity"] = {
+                "pass": rc3 == 0 and not missing_fragments,
+                "missing": missing_fragments, "scope": "displayed bullets/table/captions per page"}
+        fonts_rc, pdf_fonts, _ = run(["pdffonts", pdf])
+        images_rc, pdf_images, _ = run(["pdfimages", "-list", pdf])
+        report["pdf_tools"] = {
+            "pdfinfo": {"exit": info_rc, "stdout_tail": (pdfinfo or "")[-3000:]},
+            "pdffonts": {"exit": fonts_rc, "stdout_tail": (pdf_fonts or "")[-5000:]},
+            "pdfimages_list": {"exit": images_rc, "stdout_tail": (pdf_images or "")[-5000:]},
+            "note": "工具输出用于诊断字体替换与图片栅格化；不凭工具名称推断视觉质量"}
     else:
         report["checks"]["render_png"] = {"pass": False, "detail": "PDF 未生成，跳过渲染"}
         report["checks"]["png_nonblank"] = {"pass": False, "detail": "跳过"}
+        report["checks"]["pdf_page_count"] = {"pass": False, "detail": "跳过"}
         report["checks"]["title_in_pdf"] = {"pass": False, "detail": "跳过"}
+        if plan_slides:
+            report["checks"]["slide_text_fidelity"] = {"pass": False, "detail": "跳过"}
 
     # 5. 字体可用性
     rc4, fclist, _ = run(["fc-list", ":", "family"])
@@ -177,7 +248,10 @@ def main():
         "note": "字体项只作风险记录，不计入 core_pass；缺失时需回退并记录替换",
     }
 
-    core_names = ["pptx_integrity", "export_pdf", "render_png", "png_nonblank", "title_in_pdf"]
+    core_names = ["pptx_integrity", "export_pdf", "render_png", "png_nonblank",
+                  "pdf_page_count", "title_in_pdf"]
+    if plan_slides:
+        core_names.append("slide_text_fidelity")
     core_failed = [name for name in core_names if not report["checks"].get(name, {}).get("pass")]
     report["summary"] = {
         "slide_count": slide_count, "pdf": pdf_ok, "png_count": png_count,
