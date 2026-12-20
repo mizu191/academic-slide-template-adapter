@@ -11,9 +11,9 @@
 本作品是一个可被 Agent 加载的 Skill（`SKILL.md` + 两个脚本 + 参考规则），把“论文 + 模板 → pptx + PDF/PNG + 证据映射”固化为可复跑流程。核心是**职责分离**：模型负责语义（研究问题/方法/结果/限制 → 主线、页级主张、证据定位），脚本负责机械且可复现的模板适配。
 
 - **输入**：`/input/case.json`（含 case_id、论文/模板/起始稿路径、页数/听众/时长约束、output_contract）+ 论文 PDF + 目标模板 .pptx。
-- **关键流程**：解析材料 → 写 `plan.json`（页型/主张/图/讲稿/证据）→ `build_deck.py inspect` 剖析模板 → `build_deck.py build` 逐页构建（继承版式占位符）→ `render_check.py` 导出 PDF/PNG 并校验 → 写 `result.json`。
+- **关键流程**：解析材料 → 写 `plan.json`（页型/主张/图/讲稿/证据）→ `build_deck.py inspect` 剖析模板 → `build_deck.py build` 逐页构建（继承版式占位符）→ `render_check.py` 导出 PDF/PNG 并校验 → `finalize.py` 汇总 `result.json`。
 - **输出**：`/app/output` 下的 `deck.pptx`（可编辑、继承模板）、`deck.pdf`、逐页 `slide-*.png`、`evidence_map.json`（每页证据映射）、`template_report.json`、`render_report.json`、`result.json`。
-- **内置方法**：页型→版式映射、字号阶梯（正文≥14pt、图注≥10pt 硬下限）、溢出阶梯处理、图表等比适配（不拉伸）、占位符缺失替代、页脚/页码批量一致、导出渲染核对（PDF 页数/标题文本/字体/空白页检测）。
+- **内置方法**：页型→版式映射、字号阶梯（正文≥14pt、图注≥10pt、来源≥8pt 硬下限）、溢出阶梯处理（估算+降级+拆页）、图表等比适配（不拉伸、多图顶部对齐）、占位符缺失替代与 `insert_picture` 真实填充、CJK 字体 `a:ea` 回退、主题强调色、页脚/页码批量一致、导出渲染核对（PDF 页数/标题文本/字体/空白页/标题几何一致/溢出估算/证据完整性）。
 - **适用条件**：学术汇报/组会/答辩/开题；输入为论文或研究材料（PDF）+ 目标 .pptx 模板，或旧演示稿迁移到新模板。
 - **失败处理**：模板缺版式、占位符缺失、字体缺失、图源失效、导出失败均有明确处置与诚实记录；部分产物标 `status=partial` 并写原因，不编造数据或软件状态。
 
@@ -21,8 +21,8 @@
 
 相对基础 Agent 的常见失败模式，本 Skill 的改进点与可验证证据如下（以平台固定案例、相同输入/模板/导出环境的对照为准）：
 
-- **质量增益**：强制真实继承母版/版式/占位符，`evidence_map.json` 每页记录所用版式名可复核；字号阶梯与硬下限杜绝“压字号硬塞”；图片等比适配避免拉伸；`render_check.py` 用 PDF 文本比对检测字体替换/丢内容。
-- **效率增益**：把模板剖析、逐页构建、导出校验固化为两个脚本，单册从“反复手调”降为“一次 plan + 一次 build + 一次 check”，批量返工集中在可定位的 `change_log`/`render_report`。
-- **增益可验证**：`inspect` 与 `build` 的版式名可对照；`render_report.json` 逐项 pass/fail；`evidence_map.json` 逐页锚点与页码可供第三方复跑核对。
+- **质量增益**：强制真实继承母版/版式/占位符，`evidence_map.json` 每页记录所用版式名可复核；字号阶梯与硬下限杜绝“压字号硬塞”；图片等比适配避免拉伸；`render_check.py` 用 PDF 文本比对检测字体替换/丢内容，并自动核对标题几何一致与逐形状溢出。
+- **效率增益**：把模板剖析、逐页构建、导出校验、结果汇总固化为三个脚本，单册从“反复手调”降为“一次 plan + 一次 build + 一次 check + 一次 finalize”，批量返工集中在可定位的 `change_log`/`render_report`。
+- **增益可验证**：`inspect` 与 `build` 的版式名可对照；`render_report.json` 逐项 pass/fail；`evidence_map.json` 逐页锚点与页码可供第三方复跑核对；`result.json` 自动覆盖 output_contract 字段。本地用真实 python-pptx 跑了 4 组测试（全页型/边界/渲染降级/output_contract 两种形态），发现并修复“多图并排未顶部对齐”等缺陷，测试脚本 `testlab/run_tests.py` 可复跑。
 
 **诚实边界**：正式测试案例、白板与对照结果由平台提供；本说明中的效果为方法层面的可验证机制描述，不冒充任何基准分数或预先写好的正式答案。
