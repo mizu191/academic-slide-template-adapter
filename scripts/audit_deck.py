@@ -110,6 +110,52 @@ def slide_constraint(plan, case):
     return {"raw": raw, "unparsed": True}
 
 
+def page_evidence_items(item):
+    raw = item.get("evidence_items")
+    if raw is None:
+        raw = item.get("evidence") or []
+    if isinstance(raw, dict):
+        return [raw]
+    return [e for e in raw if isinstance(e, dict)] if isinstance(raw, list) else []
+
+
+def data_hash(value):
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def numeric_claims(slide):
+    """提取计划中的关键数字，跳过路径、版式、层级和样式参数。"""
+    found = []
+    skip = {"src", "box", "evidence", "evidence_items", "layout_hint", "notes",
+            "type", "type_name", "status", "mode", "level", "font_size_pt", "left_in", "top_in",
+            "width_in", "height_in", "slide_count"}
+    pattern = re.compile(r"(?<![A-Za-z])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?\s*%?")
+
+    def walk(value, key=""):
+        if key in skip:
+            return
+        if isinstance(value, dict):
+            for k, v in value.items():
+                walk(v, k)
+        elif isinstance(value, list):
+            for v in value:
+                walk(v, key)
+        elif isinstance(value, (int, float)) and key == "values":
+            text = str(value)
+            found.append({"token": text, "context": text})
+        elif isinstance(value, str):
+            for match in pattern.finditer(value):
+                token = match.group(0).strip()
+                digits = re.sub(r"\D", "", token)
+                if not any(c in token for c in ".%eE") and len(digits) < 2:
+                    continue
+                found.append({"token": token,
+                              "context": value[max(0, match.start() - 30):match.end() + 30]})
+    walk(slide)
+    return found
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pptx", required=True)
@@ -243,8 +289,8 @@ def main():
     record("notes_include_evidence", not notes_without_evidence, "warning",
            pages=notes_without_evidence)
 
-    # 图片与表格文件状态
-    missing_figures, failed_tables = [], []
+    # 图片与可编辑视觉对象状态
+    missing_figures, failed_tables, failed_charts = [], [], []
     for item in ev_slides:
         for fig in item.get("figures") or []:
             if fig.get("status") != "ok":
@@ -252,11 +298,15 @@ def main():
         table = item.get("table")
         if table and table.get("status") != "ok":
             failed_tables.append({"page": item.get("page"), "table": table})
+        chart = item.get("chart")
+        if chart and chart.get("status") != "ok":
+            failed_charts.append({"page": item.get("page"), "chart": chart})
     record("figure_assets", not missing_figures, failures=missing_figures)
     record("editable_tables", not failed_tables, failures=failed_tables)
+    record("editable_charts", not failed_charts, failures=failed_charts)
 
     # 独立核对成品图片比例与证据记录，并检查图片是否被裁切。
-    aspect_issues = []
+    aspect_issues, image_hash_issues = [], []
     for si, slide in enumerate(slides):
         expected = [f for f in (ev_slides[si].get("figures") or []) if f.get("status") == "ok"] \
             if si < len(ev_slides) else []
@@ -273,7 +323,53 @@ def main():
             crops = [getattr(pic, attr, 0.0) for attr in ("crop_left", "crop_right", "crop_top", "crop_bottom")]
             if any(abs(v) > 1e-6 for v in crops):
                 aspect_issues.append({"page": si + 1, "issue": "picture_cropped", "crop": crops})
+            try:
+                embedded_hash = hashlib.sha256(pic.image.blob).hexdigest()
+                if fig.get("embedded_sha256") and embedded_hash != fig.get("embedded_sha256"):
+                    image_hash_issues.append({"page": si + 1, "issue": "embedded_image_changed"})
+                if fig.get("source_sha256") and embedded_hash != fig.get("source_sha256"):
+                    image_hash_issues.append({"page": si + 1, "issue": "source_embedded_hash_mismatch"})
+                src = fig.get("src")
+                if src and os.path.exists(src) and fig.get("source_sha256") and sha256(src) != fig.get("source_sha256"):
+                    image_hash_issues.append({"page": si + 1, "issue": "source_file_changed_after_build", "src": src})
+            except Exception as exc:
+                image_hash_issues.append({"page": si + 1, "issue": "image_hash_unavailable", "detail": str(exc)})
     record("figure_aspect_and_crop", not aspect_issues, issues=aspect_issues)
+    record("figure_source_hash", not image_hash_issues, issues=image_hash_issues)
+
+    # 原生表格/图表：独立读取成品数据并重算哈希，防止对象替换或数据错配。
+    native_issues = []
+    for si, slide in enumerate(slides):
+        ev = ev_slides[si] if si < len(ev_slides) else {}
+        tables = [sh.table for sh in slide.shapes if getattr(sh, "has_table", False)]
+        charts = [sh.chart for sh in slide.shapes if getattr(sh, "has_chart", False)]
+        expected_tables = 1 if (ev.get("table") or {}).get("status") == "ok" else 0
+        expected_charts = 1 if (ev.get("chart") or {}).get("status") == "ok" else 0
+        if len(tables) != expected_tables:
+            native_issues.append({"page": si + 1, "object": "table", "issue": "count_mismatch",
+                                  "actual": len(tables), "expected": expected_tables})
+        if len(charts) != expected_charts:
+            native_issues.append({"page": si + 1, "object": "chart", "issue": "count_mismatch",
+                                  "actual": len(charts), "expected": expected_charts})
+        table_ev = ev.get("table") or {}
+        if tables and table_ev.get("data_sha256") and tables[0].rows:
+            matrix = [[cell.text for cell in row.cells] for row in tables[0].rows]
+            actual = {"columns": matrix[0], "rows": matrix[1:]}
+            if data_hash(actual) != table_ev.get("data_sha256"):
+                native_issues.append({"page": si + 1, "object": "table", "issue": "data_hash_mismatch"})
+        chart_ev = ev.get("chart") or {}
+        if charts and chart_ev.get("data_sha256"):
+            try:
+                chart = charts[0]
+                categories = [str(c.label) for c in chart.plots[0].categories]
+                series = [{"name": str(ser.name), "values": [None if v is None else float(v) for v in ser.values]}
+                          for ser in chart.series]
+                if data_hash({"categories": categories, "series": series}) != chart_ev.get("data_sha256"):
+                    native_issues.append({"page": si + 1, "object": "chart", "issue": "data_hash_mismatch"})
+            except Exception as exc:
+                native_issues.append({"page": si + 1, "object": "chart",
+                                      "issue": "chart_data_unreadable", "detail": str(exc)})
+    record("native_object_data_fidelity", not native_issues, issues=native_issues)
 
     # 页级证据与原文锚点（锚点问题属于警告，需模型回查，不自动判整册失败）。
     sources = []
@@ -285,35 +381,60 @@ def main():
     evidence_issues, anchor_issues = [], []
     for item in ev_slides:
         page, kind = item.get("page"), item.get("type")
-        ev = item.get("evidence") or {}
-        source = ev.get("source") or {}
-        anchor = str(ev.get("anchor") or "").strip()
-        if kind not in ("title", "section", "thank_you") and not source.get("ref"):
-            evidence_issues.append({"page": page, "issue": "missing_source_ref"})
-        if kind not in ("title", "section", "thank_you") and not anchor:
-            evidence_issues.append({"page": page, "issue": "missing_anchor"})
-        if anchor and sources:
-            n_anchor = norm(anchor)
-            global_found = any(n_anchor in norm(src["text"]) for src in sources)
-            page_no = source.get("page")
-            page_found = None
-            if isinstance(page_no, int):
-                for src in sources:
-                    if 1 <= page_no <= len(src["pages"]):
-                        page_found = n_anchor in norm(src["pages"][page_no - 1])
-                        if page_found:
-                            break
-            if not global_found:
-                anchor_issues.append({"page": page, "issue": "anchor_not_found", "anchor": anchor[:80]})
-            elif page_found is False:
-                anchor_issues.append({"page": page, "issue": "anchor_page_mismatch",
-                                      "source_page": page_no, "anchor": anchor[:80]})
+        items = page_evidence_items(item)
+        if kind not in ("title", "section", "thank_you") and not items:
+            evidence_issues.append({"page": page, "issue": "missing_evidence_items"})
+        for ev in items:
+            source = ev.get("source") or {}
+            if not isinstance(source, dict):
+                source = {"ref": str(source)}
+            anchor = str(ev.get("anchor") or "").strip()
+            if kind not in ("title", "section", "thank_you") and not source.get("ref"):
+                evidence_issues.append({"page": page, "issue": "missing_source_ref"})
+            if kind not in ("title", "section", "thank_you") and not anchor:
+                evidence_issues.append({"page": page, "issue": "missing_anchor"})
+            if anchor and sources:
+                n_anchor = norm(anchor)
+                global_found = any(n_anchor in norm(src["text"]) for src in sources)
+                page_no = source.get("page")
+                page_found = None
+                if isinstance(page_no, int):
+                    for src in sources:
+                        if 1 <= page_no <= len(src["pages"]):
+                            page_found = n_anchor in norm(src["pages"][page_no - 1])
+                            if page_found:
+                                break
+                if not global_found:
+                    anchor_issues.append({"page": page, "issue": "anchor_not_found", "anchor": anchor[:80]})
+                elif page_found is False:
+                    anchor_issues.append({"page": page, "issue": "anchor_page_mismatch",
+                                          "source_page": page_no, "anchor": anchor[:80]})
     record("page_evidence_complete", not evidence_issues, "warning", issues=evidence_issues)
     if sources:
         record("anchors_match_source", not anchor_issues, "warning",
                issues=anchor_issues, source_files=[s["path"] for s in sources])
     else:
         record("anchors_match_source", None, "warning", detail="未提供 --source-text，未核验")
+
+    # 数字声明独立核验：找不到完全一致的来源表示需要回查，不自动推断其必然错误。
+    numeric_issues, numeric_total = [], 0
+    plan_slides = plan.get("slides") or []
+    source_haystack = norm("\n".join(src["text"] for src in sources))
+    for si, slide_spec in enumerate(plan_slides):
+        anchors = " ".join(str(e.get("anchor") or "") for e in page_evidence_items(ev_slides[si])) \
+            if si < len(ev_slides) else ""
+        allowed = source_haystack + norm(anchors)
+        for claim in numeric_claims(slide_spec):
+            numeric_total += 1
+            if sources and norm(claim["token"]) not in allowed:
+                numeric_issues.append({"page": si + 1, "token": claim["token"],
+                                       "context": claim["context"]})
+    if sources:
+        record("numeric_claims_match_source", not numeric_issues, "warning",
+               checked=numeric_total, unverified=numeric_issues)
+    else:
+        record("numeric_claims_match_source", None, "warning",
+               checked=0, detail="未提供 --source-text，未核验数字声明")
 
     # 六类内容覆盖（页型缺失为警告，固定页数少时由模型说明取舍）。
     kinds = {item.get("type") for item in ev_slides}
@@ -355,7 +476,7 @@ def main():
 
     residual = [c for c in evidence.get("change_log", [])
                 if c.get("action") in ("residual_overflow", "bullets_not_written", "table_failed",
-                                       "dense_table", "layout_hint_not_matched")]
+                                       "chart_failed", "dense_table", "layout_hint_not_matched")]
     record("build_change_log_reviewed", not residual, "warning", unresolved=residual)
     write_and_exit(args.out, checks)
 
