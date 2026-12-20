@@ -29,6 +29,7 @@ try:
     from pptx.dml.color import RGBColor
     from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
     from pptx.enum.shapes import PP_PLACEHOLDER
+    from pptx.oxml.ns import qn
 except Exception as e:  # pragma: no cover
     sys.stderr.write("FATAL: python-pptx 不可用: %s\n" % e)
     sys.exit(2)
@@ -52,6 +53,10 @@ TITLE_SLIDE_MAIN = 36.0
 TITLE_SLIDE_SUB = 16.0
 
 LINE_HEIGHT = 1.30      # 行高系数（保守）
+
+# 运行时上下文（build() 内设置）：plan 级字体回退 + 主题强调色
+CUR_FONTS = {}      # {"latin": ..., "ea": ...}，缺省继承主题，不覆盖
+CUR_ACCENT = None   # 主题 accent1 十六进制色，用于 "emphasize": true
 
 # 页型 -> 版式名关键词（小写包含匹配，顺序即优先级）
 LAYOUT_KEYS = [
@@ -256,7 +261,20 @@ def find_placeholder(slide, ptype=None, idx=None):
 # ----------------------------------------------------------------------------
 # 内容写入
 # ----------------------------------------------------------------------------
-def _set_run(run, size, bold=False, color=None, name=None):
+def _set_ea(run, typeface):
+    """给 run 设置东亚字体（a:ea），处理中文字体回退。失败静默。"""
+    try:
+        rPr = run._r.get_or_add_rPr()
+        ea = rPr.find(qn('a:ea'))
+        if ea is None:
+            ea = rPr.makeelement(qn('a:ea'), {})
+            rPr.append(ea)
+        ea.set('typeface', typeface)
+    except Exception:
+        pass
+
+
+def _set_run(run, size, bold=False, color=None, name=None, ea=None):
     run.font.size = Pt(size)
     run.font.bold = bold
     if color:
@@ -264,8 +282,12 @@ def _set_run(run, size, bold=False, color=None, name=None):
             run.font.color.rgb = RGBColor.from_string(color.lstrip("#"))
         except Exception:
             pass
-    if name:  # 仅在需要显式回退字体时设置
-        run.font.name = name
+    latin = name or CUR_FONTS.get("latin")
+    eaf = ea or CUR_FONTS.get("ea")
+    if latin:  # 仅在需要显式字体回退时设置，缺省继承主题
+        run.font.name = latin
+    if eaf:
+        _set_ea(run, eaf)
 
 
 def write_title(slide, text, kind):
@@ -329,9 +351,10 @@ def write_body(slide, bullets, title_shape=None):
         first = False
         p.text = b.get("text", "")
         p.level = lvl
+        color = b.get("color") or (CUR_ACCENT if b.get("emphasize") else None)
         for run in p.runs:
             _set_run(run, s, bold=bool(b.get("bold")),
-                     color=b.get("color"), name=b.get("font"))
+                     color=color, name=b.get("font"), ea=b.get("font_ea"))
     return ph, overflows
 
 
@@ -427,8 +450,9 @@ def place_figures(slide, figures, box, picture_ph=None):
         try:
             iw, ih = _img_size(src)
             w, h = _fit_into(iw, ih, cw, ch)
+            # 水平居中、顶部对齐（多图并排时等高对齐，caption 位置一致）
             pic = slide.shapes.add_picture(src, Inches(cx + (cw - w) / 2.0),
-                                           Inches(cy + (ch - h) / 2.0),
+                                           Inches(cy),
                                            width=Inches(w), height=Inches(h))
             if caption:
                 _add_caption(slide, cx, cy + ch + 0.02, cw, cap_h, caption)
@@ -461,30 +485,46 @@ def add_footer(slide, footer_text, page_num, show, sw_in, sh_in):
         if fp is not None:
             fp.text_frame.clear()
             fp.text_frame.paragraphs[0].text = footer_text
+            for run in fp.text_frame.paragraphs[0].runs:
+                _set_run(run, SOURCE)
         else:
             tb = slide.shapes.add_textbox(Inches(0.5), Inches(sh_in - 0.55),
                                           Inches(max(2.0, sw_in - 2.0)), Inches(0.35))
             tb.text_frame.paragraphs[0].text = footer_text
+            for run in tb.text_frame.paragraphs[0].runs:
+                _set_run(run, SOURCE)
     # 页码（独立处理）
     sp = find_placeholder(slide, PP_PLACEHOLDER.SLIDE_NUMBER)
     if sp is not None:
         sp.text_frame.clear()
         sp.text_frame.paragraphs[0].text = str(page_num)
+        for run in sp.text_frame.paragraphs[0].runs:
+            _set_run(run, SOURCE)
     else:
         tb2 = slide.shapes.add_textbox(Inches(sw_in - 1.0), Inches(sh_in - 0.55),
                                        Inches(0.6), Inches(0.35))
         tb2.text_frame.paragraphs[0].text = str(page_num)
+        for run in tb2.text_frame.paragraphs[0].runs:
+            _set_run(run, SOURCE)
 
 
 # ----------------------------------------------------------------------------
 # 构建主流程
 # ----------------------------------------------------------------------------
 def build(plan, template_path, out_pptx, out_evidence):
+    global CUR_FONTS, CUR_ACCENT
     prs = Presentation(template_path)
     slides = plan.get("slides", [])
     slide_types = sorted({s.get("type", "content") for s in slides})
     layout_map, layouts = build_layout_map(prs, slide_types)
     footer_text = plan.get("footer", "")
+    # 运行时上下文：plan 级字体回退（缺省继承主题） + 主题强调色
+    CUR_FONTS = dict(plan.get("fonts", {}) or {})
+    try:
+        th = _parse_theme(prs.slide_masters[0])
+        CUR_ACCENT = th.get("colors", {}).get("accent1")
+    except Exception:
+        CUR_ACCENT = None
 
     evidence = []
     change_log = []
@@ -497,6 +537,9 @@ def build(plan, template_path, out_pptx, out_evidence):
         title_shape = write_title(slide, spec.get("title", ""), kind)
         bullets = spec.get("bullets", []) or []
         _body_ph, overflows = write_body(slide, bullets, title_shape)
+        if bullets and _body_ph is None:
+            change_log.append({"page": i + 1, "action": "bullets_dropped_no_body_placeholder",
+                               "detail": "版式 %s 无正文占位符，%d 条要点被丢弃" % (layout.name, len(bullets))})
 
         figures = spec.get("figures", []) or []
         pic_ph = find_placeholder(slide, PP_PLACEHOLDER.PICTURE)
@@ -545,6 +588,9 @@ def build(plan, template_path, out_pptx, out_evidence):
             "case_id": plan.get("case_id"),
             "title": plan.get("title"),
             "footer": footer_text,
+            "slide_size": "%s x %s in" % (emu(prs.slide_width), emu(prs.slide_height)),
+            "fonts": dict(CUR_FONTS),
+            "accent": CUR_ACCENT,
             "layout_map": {k: {"index": v, "name": layouts[v].name} for k, v in layout_map.items()},
             "slides": evidence,
             "change_log": change_log,
