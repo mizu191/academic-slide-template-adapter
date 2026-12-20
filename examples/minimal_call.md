@@ -1,84 +1,89 @@
-# 最小调用示例（minimal call example）
+# 最小调用示例
 
-> 本文件是**示意示例**，用于说明接口与完整流程，不冒充任何正式案例结果。所有数字/标题为虚构占位内容。
+> 本文件仅说明接口与流程。标题、数字、输入路径和输出片段均为**合成示意**，不是正式案例结果，也不是真实导出证据。
 
 ## 输入
 
-假设案例输入位于 `/input`：
+- `/input/case.json`：含 `case_id`、实际材料路径、固定页数和 `output_contract`。
+- `/input/paper.pdf`：合成示例路径；真实运行时以 case.json 为准。
+- `/input/template.pptx`：目标模板。
 
-- `/input/case.json`：含 `case_id`、`paper`（论文 PDF）、`template`（模板 pptx）、`slide_count`、`output_contract`。
-- `/input/paper.pdf`：论文原文。
-- `/input/template.pptx`：目标模板（含母版/版式/占位符）。
-
-## 调用步骤
+## 调用流程
 
 ```bash
-# 1) 读输入契约
-cat /input/case.json          # 记录 case_id、文件路径、slide_count、output_contract
+cat /input/case.json
 ls -R /input
 
-# 2) 解析论文（提取主线与证据）
+# 论文提取；若要求适配起始稿，还必须执行后面的 extract
 pdftotext -layout /input/paper.pdf /app/work/paper.txt
-# 需要图时：pdfimages -png /input/paper.pdf /app/work/img 或 pdftoppm 整页渲染
 
-# 3) 剖析模板
+# 可选但起始稿任务必做：导出原稿文字、图片、表格与备注
+python /app/submission/scripts/build_deck.py extract \
+  --pptx /input/starting.pptx --out /app/work/starting_deck.json \
+  --media-dir /app/work/starting_media
+
+# 模板剖析
 python /app/submission/scripts/build_deck.py inspect \
-  --pptx /input/template.pptx --out /app/work/template.json
-
-# 4) 由模型写 plan.json（页计划：type/title/claim/bullets/figures/notes/evidence）
-#    （示意：仅展示结构，内容为虚构）
-cat > /app/work/plan.json <<'EOF'
-{
-  "case_id": "demo-case",
-  "title": "示例研究汇报",
-  "audience": "课题组", "duration_min": 15,
-  "slides": [
-    {"type": "title", "title": "示例研究：方法与结论", "claim": "",
-     "notes": "开场一句话说明主题。"},
-    {"type": "motivation", "title": "研究问题",
-     "claim": "现有方法在 X 上存在空白。",
-     "bullets": [{"level": 0, "text": "背景与空白（示意）"}],
-     "evidence": {"source": {"kind": "section", "ref": "Introduction", "page": 1},
-                  "anchor": "（示意锚点）", "uncertainty": "low"}},
-    {"type": "results", "title": "主要结果",
-     "claim": "方法 A 在指标 M 上优于基线。",
-     "figures": [{"src": "/app/work/fig1.png", "caption": "图 1 主要结果（示意）", "fit": "fit"}],
-     "notes": "先讲结论，再指图 1。",
-     "evidence": {"source": {"kind": "figure", "ref": "Figure 1", "page": 5},
-                  "anchor": "p=0.003", "uncertainty": "low"}}
-  ]
-}
-EOF
-
-# 5) 构建 pptx + 证据映射
-python /app/submission/scripts/build_deck.py build \
-  --template /input/template.pptx --plan /app/work/plan.json \
-  --out /app/output/deck.pptx --evidence /app/output/evidence_map.json
-
-# 6) 导出与渲染校验（批量一致性/溢出估算/证据完整性一并校验）
-python /app/submission/scripts/render_check.py \
-  --pptx /app/output/deck.pptx --out-dir /app/output --work /app/work \
-  --evidence /app/output/evidence_map.json
-
-# 7) 汇总 result.json（覆盖 output_contract 字段 + case_id，见 SKILL.md §10）
-python /app/submission/scripts/finalize.py \
-  --case /input/case.json --out-dir /app/output --work /app/work \
-  --plan /app/work/plan.json --template /app/work/template.json
+  --pptx /input/template.pptx --out /app/output/template_report.json
 ```
 
-## 示意输出（虚构）
-
-`/app/output/` 下得到：`deck.pptx`、`deck.pdf`、`deck-1.png`…、`evidence_map.json`、`render_report.json`、`result.json`。
-
-`evidence_map.json` 片段（示意）：
+由模型根据真实原文写 `plan.json`。以下为合成结构示例：
 
 ```json
 {
   "case_id": "demo-case",
+  "title": "示例研究汇报",
+  "slide_count": 3,
+  "audience": "课题组",
+  "duration_min": 10,
   "slides": [
-    {"page": 3, "type": "results", "layout": {"index": 2, "name": "Title and Content"},
-     "title": "主要结果", "claim": "方法 A 在指标 M 上优于基线。",
-     "figures": [{"index": 0, "status": "ok", "aspect": 1.5}],
+    {"type": "title", "title": "示例研究：方法与结论", "notes": "开场"},
+    {"type": "motivation", "title": "研究问题", "claim": "现有方法存在空白",
+     "bullets": [{"level": 0, "text": "背景与空白（示意）"}], "notes": "先讲问题",
+     "evidence": {"source": {"kind": "section", "ref": "Introduction", "page": 1},
+                   "anchor": "（示意锚点）", "uncertainty": "low"}},
+    {"type": "results", "title": "主要结果", "claim": "方法 A 改善指标 M",
+     "figures": [{"src": "/app/work/fig1.png", "caption": "图 1 主要结果（示意）"}],
+     "notes": "先结论后图",
+     "evidence": {"source": {"kind": "figure", "ref": "Figure 1", "page": 5},
+                   "anchor": "p=0.003", "uncertainty": "low"}}
+  ]
+}
+```
+
+构建、真实导出、写草稿结果并审计：
+
+```bash
+python /app/submission/scripts/build_deck.py build \
+  --template /input/template.pptx --plan /app/work/plan.json \
+  --out /app/output/deck.pptx --evidence /app/output/evidence_map.json
+
+python /app/submission/scripts/render_check.py \
+  --pptx /app/output/deck.pptx --out-dir /app/output --work /app/work
+
+# 此处由模型逐字段读取 output_contract，先写 /app/output/result.json，禁止猜值。
+python /app/submission/scripts/audit_deck.py \
+  --pptx /app/output/deck.pptx --plan /app/work/plan.json \
+  --evidence /app/output/evidence_map.json --case /input/case.json \
+  --result /app/output/result.json --source-text /app/work/paper.txt \
+  --out /app/output/audit_report.json
+```
+
+## 示意输出
+
+`/app/output` 应包含 `deck.pptx`、`deck.pdf`、`slide-1.png` 等真实预览，以及 `evidence_map.json`、`template_report.json`、`render_report.json`、`audit_report.json`、`result.json`。
+
+`evidence_map.json` 片段（合成示意）：
+
+```json
+{
+  "case_id": "demo-case",
+  "template": "/input/template.pptx",
+  "slides": [
+    {"page": 3, "type": "results",
+     "layout": {"index": 1, "name": "Title and Content", "selection": "type"},
+     "title": "主要结果", "claim": "方法 A 改善指标 M",
+     "figures": [{"index": 0, "status": "ok", "aspect": 0.625}],
      "evidence": {"source": {"ref": "Figure 1", "page": 5}, "anchor": "p=0.003"}}
   ]
 }
@@ -86,5 +91,7 @@ python /app/submission/scripts/finalize.py \
 
 ## 失败与回退
 
-- 脚本报错时读报错信息，按 `SKILL.md` 规则用内联 python-pptx 重建；同一失败不重复第三次。
-- 图源缺失：`status=missing` 并 `uncertainty=high`，保留占位，不编造。
+- 固定页数不符时先修 plan，再重建；不能用空白页凑数。
+- 缺图时记录 `missing` 与高不确定性，不编造图片。
+- 锚点找不到时回查原文并修正，不删除不利证据。
+- 导出工具不可用时保留 pptx 和日志、标 `partial`，不能用合成 PNG 冒充真实预览。
