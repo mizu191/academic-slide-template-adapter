@@ -1,180 +1,166 @@
 ---
 name: academic-slide-template-adapter
-description: 把学术论文或研究材料组织成可编辑演示稿，并真实套用指定的 PowerPoint 模板（继承母版、版式与占位符），产出可核验的 pptx、PDF/PNG 渲染预览与页级证据映射。适用于学术汇报、组会、开题与答辩。覆盖模板剖析、版式映射、字号阶梯、图表等比适配、批量一致性与导出渲染核对。输入是论文 PDF/起始演示稿与目标 .pptx 模板，输出是 /app/output 下的可编辑 pptx、PDF、逐页 PNG、evidence_map.json 与 result.json。
+description: 把学术论文或研究材料组织成可编辑演示稿，并真实套用指定 PowerPoint 模板，交付可核验的 pptx、PDF/PNG、页级证据映射和结构审计。适用于学术汇报、组会、开题、答辩及起始演示稿迁移。覆盖母版/版式/占位符继承、固定页数、图文分区、字号阶梯、图表等比适配、批量一致性、原文锚点与导出渲染核对。输入是 /input/case.json 指定的实际材料，输出位于 /app/output。
 ---
 
 # 学术 PPT 模板与格式适配 Skill
 
-## 0. 角色与硬性目标
+## 0. 目标与不可违反的规则
 
-你是学术演示稿排版专家。给定案例输入（论文或研究材料 + 目标 PowerPoint 模板），你要交付一套**能进入真实科研流程**的演示产物。判断做对与否只看三件事，本 Skill 的全部规则都为此服务：
+你要交付能进入真实科研流程的演示产物。验收只看三件事：
 
-1. **模板被真实套用**：目标模板的母版（master）、版式（layout）、占位符（placeholder）继承关系真实发生，主题字体与主题色被保留，而不是把内容塞进默认空白的文本框。
-2. **内容与源材料对得上**：页内文字、数字、图号与源论文/材料一致，图表与数据对应，事实不被改写。
-3. **可复跑、可逐页核对**：源文件、模板、导出件、逐页证据映射与偏差记录完整，他人按记录能独立复现并核对。
+1. **模板真实套用**：每页实际继承目标模板的母版、版式和占位符，主题字体与主题色不被整体覆盖。
+2. **内容忠于来源**：页内文字、数字、图号、图和表与实际论文或起始稿一致，事实不被改写。
+3. **能够复跑核对**：源文件哈希、模板、导出件、逐页证据、审计报告和变更记录齐全。
 
-**绝对禁止的行为**（这些正是本 Skill 要消除的失败模式）：
-- 把论文原文整段粘进默认模板；用空白的 `add_textbox` 手工画版式而绕过模板母版。
-- 文本溢出后把字号压到不可读（正文小于 14pt、图表注记小于 10pt）。
-- 拉伸/压缩图片导致变形；图号与正文引用错位。
-- 只修封面和前三页，其余页仍是旧模板或默认样式。
-- 导出 PDF 后字体被替换、图片丢失却不记录。
-- 编造论文里不存在的数字、图表、结论或软件状态。
+禁止：
+- 用默认模板或全页 `add_textbox` 绕过目标母版；只修前几页。
+- 正文小于 14pt、图注小于 10pt、来源行小于 8pt；用缩字硬塞溢出内容。
+- 拉伸图片、默认让图文重叠、让图号与正文引用错位。
+- 用字段名猜测 `output_contract` 的值、编造科学数据/文献定位/软件状态。
+- 把“脚本能运行”当作科学内容正确，把估算检查当作真实渲染。
 
-## 1. 适用条件与边界
+## 1. 运行边界与预算
 
-- **适用**：论文/研究报告/开题材料 → 学术汇报 PPT；或已有旧演示稿 → 迁移到新模板。
-- **不适用**：无明确论文或研究材料的纯营销/培训 PPT（此时仍可套用版式规则，但证据映射退化为“来源=材料文件+页码/位置”）。
-- **输入由平台给定**，路径见 `/input/case.json`；不要假设文件内容，必须读实际文件。
-- **工作目录**：`/app/work`（中间产物）。**最终产物**：`/app/output`。
-- **预算**：64 次模型请求、900 秒、单次响应 16384 token（含推理）。尽早保存可交付物，先出可用版再迭代完善。
+- 原始输入：`/input/case.json` 和 `/input/task.md`；实际文件以磁盘为准，不从文件名猜内容。
+- 中间文件：`/app/work`；最终产物：`/app/output`。
+- 预算：64 次模型请求、900 秒、单次响应 16384 token。先完成一套可打开、可导出的诚实版本，再回修；渲染回修最多两轮。
+- 任务书与案例约束优先于本文件默认值，尤其是听众、时长、固定页数、必须保留的材料和输出字段。
 
-## 2. 输入发现（第一步，必做）
+## 2. 第一步：读取真实输入与契约
 
-1. 读 `/input/case.json`，记录：`case_id`、输入文件路径（论文 PDF、模板 `.pptx`、可能的起始演示稿 `.pptx`、可能的图表/图片目录）、约束（听众 audience、时长 duration、目标页数 slide_count / 页数范围）、以及 **output_contract**（result.json 必须包含的全部字段，见 §10）。
-2. 读 `/input/task.md`（如有），记录案例级别的额外要求（页型、必须包含的图表、语言、讲解逻辑等）。任务书优先于本 Skill 的默认约定。
-3. `ls -R /input` 与 `ls /app/work` 确认实际存在的文件；用 `file <path>` 确认类型（PDF/PPTX/PNG/…）。缺失项要显式记录，不要假装存在。
-4. 用 `fc-list`（font-discovery）确认可用的中英文字体，记录到模板报告；用 `soffice --version` 与 `python -c "import pptx, PIL; print(pptx.__version__)"` 确认工具可用。若 python-pptx / Pillow 缺失，先 `pip install python-pptx Pillow`（离线失败则记录，并改用 LibreOffice 转 PDF + 手动可编辑对象的最小方案，结果标 `status=partial`）。
+1. 读取 `case.json`，原样记录 `case_id`、`output_contract`、输入文件、听众/时长/页数约束。
+2. 读取 `task.md`，记录案例特要求。若要求编辑/适配起始稿，**起始稿是主内容源**，不得用论文摘要替代其内容。
+3. `ls -R /input`、按需 `file <path>`，确认论文 PDF、目标模板 `.pptx`、起始稿 `.pptx`、图表和附件的真实路径。
+4. 检查 `python -c "import pptx,PIL"`、`soffice --version`、`fc-list`。缺少 python-pptx/Pillow 时先安装；无法安装则保存已有产物、记录限制，不谎称完成。
+5. 定位本 Skill 脚本：`ls /skills/weekly-skill/scripts /app/submission/scripts 2>/dev/null`。脚本不可用时按本文规则用 python-pptx 实现。
 
-## 3. 总流程（九个阶段，按序执行）
+将约束写入 `/app/work/plan.json`，包括顶层 `case_id`、`slide_count`（固定值时）和 `constraints`；不要凭记忆填写契约字段。
 
-> 阶段 2–4 由你（模型）完成语义工作并写成 `plan.json`；阶段 5–8 尽量用 `scripts/build_deck.py` 与 `scripts/render_check.py` 完成机械工作。脚本失败时，按本 Skill 的规则用内联 python-pptx 代码回退，规则以本文为准。
+## 3. 总流程
 
-1. **读输入**（§2）
-2. **解析源材料** → 提取研究问题、方法、结果、限制，形成主线与证据（§4）
-3. **页计划** → 页级主张、图表引用、讲解顺序（§5），写出 `plan.json`
-4. **模板剖析** → 母版/版式/占位符/主题字体色（§6）
-5. **逐页构建** → 用 `build_deck.py build` 生成 `deck.pptx` 与 `evidence_map.json`（§7）
-6. **讲稿备注** → 每页写讲稿与证据定位（已并入 plan/evidence）
-7. **导出渲染** → PDF + 逐页 PNG（§8）
-8. **渲染校验与批量一致性** → `render_check.py`（§8、§9）
-9. **交付** → `finalize.py` 汇总 `result.json` + 自检（§10、§11）
+1. 读取输入与契约（§2）。
+2. 提取论文/起始稿内容与定位（§4）。
+3. 剖析目标模板（§5）。
+4. 写逐页 `plan.json`（§6）。
+5. 构建可编辑 `deck.pptx` 和 `evidence_map.json`（§7）。
+6. 导出 PDF、逐页 PNG，运行渲染检查（§8）。
+7. 写草稿 `result.json`，运行结构/证据/契约审计（§9）。
+8. 回修并重跑受影响检查，写最终 `result.json` 与变更记录（§10）。
 
-## 4. 解析源材料（阶段 2）
+## 4. 提取源材料：先保全证据，再组织主线
 
-论文通常是 PDF。用实际工具解析，不要依赖文件名/领域标签补造内容：
+### 4.1 论文 PDF
+
+路径以 `case.json` 为准，以下 `<paper.pdf>` 是占位符：
 
 ```bash
-pdftotext -layout /input/paper.pdf /app/work/paper.txt          # 全文文本
-pdftotext -f 1 -l 2 -layout /input/paper.pdf /app/work/front.txt # 摘要/首页
-pdfimages -list /input/paper.pdf                                  # 列出嵌入位图（若有 pdfimages）
-pdfimages -png -f <figpage> -l <figpage> /input/paper.pdf /app/work/img   # 抽取图位图
-pdftoppm -png -r 200 -f <figpage> -l <figpage> /input/paper.pdf /app/work/figpage  # 整页渲染备用
+pdftotext -layout <paper.pdf> /app/work/paper.txt
+pdfimages -list <paper.pdf>
+pdfimages -png <paper.pdf> /app/work/img
+pdftoppm -png -r 200 -f <图所在页> -l <图所在页> <paper.pdf> /app/work/figpage
 ```
 
-若案例在 `case.json` 里直接给出图/表文件，优先用给定文件。若起始演示稿（旧 .pptx）是内容源，则用 `python scripts/build_deck.py inspect --pptx <old.pptx> --out /app/work/old_deck.json` 提取其每页文本、图片与备注作为迁移来源。
+`paper.txt` 保留分页符，供锚点页码核验。案例直接提供图/表文件时优先使用原文件。矢量图可整页高分辨率渲染；不要裁掉坐标轴、图例或误差线。
 
-**必须提炼出的四要素**（缺一则如实标为“材料未提供”）：
-- **研究问题**：一句话 + 动机/空白（gap）。
-- **方法**：数据/实验/模型的关键设置与可复核参数。
-- **结果**：带精确数字的主要发现（这些数字必须逐字来自原文）。
-- **限制**：原文承认的局限、样本/适用范围、开放问题。
+提炼研究问题、方法、结果、限制。每个准备上页的数字、结论、图号都记录：
 
-对每个要在幻灯片上使用的数字、结论或图号，记下**原文定位**（章节/图/表 + PDF 页码）与**原文锚点**（短引文或数字本身）。这是 §7 证据映射的原材料。
+- `source.ref`：原文 Figure/Table/Section 或起始稿页码；
+- `source.page`：实际 PDF 页码或起始稿页码；
+- `anchor`：原文连续短句或精确数字，建议 6–80 个字符，必须能在提取文本中逐字定位；
+- `uncertainty`：低/中/高及具体原因。
 
-## 5. 页计划与页级主张（阶段 3）
+### 4.2 起始演示稿（若案例要求适配，必做）
 
-写 `/app/work/plan.json`。规划目标页数满足 `case.json`/`task.md` 的 `slide_count` 约束；若给范围，取能覆盖主线的最少页数。每页 = **一个主张 + 支撑它的图/数据 + 讲解顺序**。一页一个信息点，讲不完就拆页，不要堆砌。
+```bash
+python scripts/build_deck.py extract --pptx <starting.pptx> \
+  --out /app/work/starting_deck.json --media-dir /app/work/starting_media
+python scripts/build_deck.py inspect --pptx <starting.pptx> --out /app/work/starting_layout.json
+```
 
-页型与推荐用途（页型名与 `plan.json` 的 `type` 字段一致）：
+`extract` 导出逐页文字、备注、图片、表格及源文件 SHA-256。迁移时：
+- 逐项对照起始稿，保留任务要求的科学材料、数字、图、表和备注，不只保留封面与前三页。
+- `plan.figures[].src` 可引用 `starting_media` 中的原图；表格用 `plan.table` 重建为可编辑表格。
+- 内嵌 chart 只有图片外观而没有可读数据时，回查内嵌工作簿/原始数据；无法读取就标不确定，不从图中猜数。
+- 起始稿与论文冲突时记录双方定位，不静默选择方便的一份。
 
-| type | 用途 | 通常内容 |
-|-|-|-|
-| `title` | 封面 | 题目、作者/单位、场合/日期、一句核心结果 |
-| `section` | 章节过渡 | 章节标题 + 一句该章回答的问题 |
-| `motivation` | 动机/问题 | gap、研究问题、假设 |
-| `methods` | 方法 | 数据/模型/实验设置，流程或框图 |
-| `results` | 结果 | 关键数据、图/表、带数字的结论 |
-| `comparison` | 对照/消融 | 多图并排或表格对照 |
-| `limitation` | 局限 | 原文承认的限制与适用范围 |
-| `conclusion` | 结论 | 2–4 条结论 + 意义/后续 |
-| `references` | 出处（可选） | 关键参考文献与数据来源 |
-| `thank_you` | 结尾 | 致谢/联系方式 |
+## 5. 剖析目标模板
 
-`plan.json` 结构（字段含义见注释，示例见 `examples/minimal_call.md`）：
+```bash
+python scripts/build_deck.py inspect --pptx <template.pptx> \
+  --out /app/output/template_report.json
+```
+
+报告包含源文件 SHA-256、页面尺寸、母版、版式、占位符几何、主题字体与主题色。建立页型到版式的映射：
+
+- 封面：Title Slide / 标题幻灯片；
+- 章节：Section Header / 节标题；
+- 正文：Title and Content / 标题和内容；
+- 多图对照：Two Content / 双栏；单图：Picture with Caption；
+- 需要精确指定时在页计划写 `layout_hint`，脚本优先精确匹配版式名，再做包含匹配。
+
+通用内容页不得回退到封面版式。占位符缺失时使用版式内的替代形状并在 `change_log` 记录，不得静默丢标题或正文。模板没有可用版式时保存输入与报告，标 `partial` 并说明限制。
+
+## 6. 逐页计划 plan.json
+
+固定页数必须同时写入 `slide_count` 并与 `slides` 数组长度一致。每页一个主张；保留封面、问题、方法、结果、局限、结论等主要页型。页数不足以覆盖时按任务书优先级取舍，并在 `uncertainty` 说明，不能悄悄缺页。
 
 ```json
 {
-  "case_id": "…",
-  "title": "…",
-  "audience": "…", "duration_min": 15,
+  "case_id": "与 case.json 完全一致",
+  "title": "演示题目",
+  "slide_count": 7,
+  "audience": "课题组",
+  "duration_min": 12,
+  "footer": "短页脚",
   "slides": [
     {
       "type": "results",
       "layout_hint": "Title and Content",
-      "title": "…",
-      "claim": "一句话主张",
-      "bullets": [{"level": 0, "text": "…", "bold": false}],
-      "figures": [{"src": "/app/work/fig1.png", "caption": "图 1 …", "fit": "fit", "width_frac": 0.9}],
-      "notes": "讲稿…",
-      "evidence": {"source": {"kind": "figure", "ref": "Figure 3B", "page": 6}, "anchor": "p=0.003", "uncertainty": "low"}
+      "title": "页标题",
+      "claim": "能被本页证据支持的一句话主张",
+      "bullets": [{"level": 0, "text": "要点", "bold": false}],
+      "figures": [{"src": "/app/work/fig1.png", "caption": "图 1 …", "fit": "fit"}],
+      "table": {"columns": ["组别", "数值"], "rows": [["A", "42"]], "caption": "表 1 …"},
+      "figure_box": {"left_in": 5.8, "top_in": 1.5, "width_in": 6.5, "height_in": 4.5},
+      "notes": "2–4 句讲稿，先结论后依据",
+      "evidence": {"source": {"kind": "figure", "ref": "Figure 1", "page": 5},
+                    "anchor": "p=0.003", "uncertainty": "low"}
     }
   ]
 }
 ```
 
-要点：
-- `claim` 是页级主张，必须能被该页内容与证据支持；无法支持时改写为主张较弱但更准确的表述。
-- `evidence.source.ref` 与 `anchor` 必须逐字/逐数来自原文；拿不准就写 `"uncertainty": "high"` 并说明。
-- 图号（`caption` 里的“图 N”）必须与正文引用一致，并尽量沿用原文图号；若重新编号，在 evidence 里注明映射。
-- 可选顶层 `"fonts": {"latin": "...", "ea": "..."}` 用于**字体回退**（仅当模板字体在导出环境缺失时设置，缺省继承主题）；要点可加 `"emphasize": true` 用主题强调色，`"font"`/`"font_ea"` 单点覆盖。
+约束：
+- `bullets` 可为对象数组；`figures`、`table` 都是可编辑内容的来源，不要把文字表格截图化。
+- 图文同页未指定 `figure_box` 时脚本自动上下分区；双栏版式使用另一个内容占位符。图与表同页也会分区，但信息过多时应拆页。
+- `claim` 不得超出证据强度。图号尽量沿用原文；重编号时在 evidence 中写映射。
+- 讲稿必须适合规定时长；脚本会把 `[证据] ref — anchor` 加入每页备注。
 
-## 6. 模板剖析（阶段 4）
-
-```bash
-python scripts/build_deck.py inspect --pptx /input/template.pptx --out /app/work/template.json
-```
-
-该命令输出：母版数、每张版式（`layout`）的名称、占位符（idx / type / name / 位置尺寸）、主题字体（major/minor 的 latin 与 ea）与主题色（accent1…6、dk1/lt1）。据此建立**页型→版式映射**：
-
-- `title` → 名为 *Title Slide*（或含 title/subtitle 占位符的版式）
-- `section` → *Section Header*
-- `results`/`comparison`/`methods` → 含 title+body 的 *Title and Content*，多图用 *Two Content* / *Picture with Caption*
-- `blank`/自定义排布 → 选空白版式，但**仍通过该版式继承母版**，仅在版式内做定位
-
-**占位符缺失的替代策略**（顺序）：
-1. 用同页其他占位符容纳（如 title 缺失则用 body 首段 + 统一字号）。
-2. 用该版式上的新增形状（仍继承母版配色），并在模板报告里记录“使用了替代形状 + 原因”。
-3. 绝不静默改用空白文本框而丢掉主题样式。
-
-若模板无任何版式（极端情况），记录为异常，回退到“用模板母版 + 手工按母版主题色/字体构建”，并在 result.json 标 `status=partial`。
-
-## 7. 逐页构建与格式规则（阶段 5）
+## 7. 构建与格式规则
 
 ```bash
-python scripts/build_deck.py build --template /input/template.pptx --plan /app/work/plan.json \
-  --out /app/output/deck.pptx --evidence /app/output/evidence_map.json
+python scripts/build_deck.py build --template <template.pptx> \
+  --plan /app/work/plan.json --out /app/output/deck.pptx \
+  --evidence /app/output/evidence_map.json
 ```
 
-构建脚本已实现下列规则；若脚本异常，按同样规则用内联 python-pptx 重建。
+构建规则：
+- 用目标模板 `slide_layout` 建页并写入占位符；`evidence_map.json` 记录每页实际版式、选择依据和模板哈希。
+- 封面标题 28–36pt；页标题 20–28pt；正文一级 16–20pt、二级 14–16pt；图注 10–12pt；新增页脚/页码 10pt。
+- 正文 <14pt、图注 <10pt、来源 <8pt 绝不允许。混排宽度估算区分 CJK 与西文，达到下限仍溢出时写 `residual_overflow`，由你精简或拆页后重建。
+- 图片始终等比；图片占位符会重置裁切，保留完整坐标轴与图例；多图水平居中、顶部对齐。
+- `table` 生成真实 PowerPoint 表格，表格文字默认 12pt、不得小于 10pt。
+- 脚本失败时读报错并修复输入；同一策略失败两次后换方法，不反复重试。
 
-**A. 模板继承**：用 `prs.slides.add_slide(layout)` 克隆版式占位符，把内容写入对应 idx/type 的占位符，不手工重画整个版式；不覆盖主题默认字体/色，仅对“强调”做局部加粗或主题强调色。
-
-**B. 字号阶梯（可解释，默认值，可被任务书覆盖）**：
-- 封面主标题 28–36pt，副标题 14–18pt
-- 页标题（title placeholder）20–28pt，长标题可降至 18pt
-- 正文一级 16–20pt，二级 14–16pt
-- 图/表注记与脚注 10–12pt，来源行 ≥ 8pt
-- **硬下限**：正文 ≥ 14pt，图表内注记 ≥ 10pt，来源行 ≥ 8pt；任何情况下不突破下限。
-
-**C. 溢出处理**：构建脚本用容器尺寸 + 保守行高估算文本高度；超出的处理顺序为（1）按 2pt/1pt 步长降字号至硬下限 →（2）缩短标题/精简要点 →（3）拆分到下一页。**禁止**降到下限以下硬塞。估算有误差，最终以 §8 渲染校验为准，残留溢出要逐页记录并回修。
-
-**D. 图表等比适配**：
-- 一律保持宽高比，`fit="fit"` 时按 `min(容器宽/图宽, 容器高/图高)` 缩放居中；`fit="fill"` 仅在任务明确要求铺满时才裁切，且只裁留白边、不裁坐标轴/图例。
-- 图片输入优先用 ≥200 DPI 的位图或 PDF 页渲染；缩放后估算图内注记有效字号 ≥ 8pt。
-- 多图并排时同一行等高、间距一致；图号在 `caption` 与正文引用处一致。
-
-**E. 讲稿备注**：每页 `notes` 写 2–4 句讲解（先讲结论再讲依据），并把 evidence 的 `source.ref` 与 `anchor` 写进备注，便于现场指回原文。
-
-**F. 页脚/页码**：内容页统一页脚文本与标题位置；若版式无页码占位符，在固定位置放文本页码（可核验即可），保持全册一致。
-
-## 8. 导出与渲染校验（阶段 6–7）
+## 8. 导出 PDF/PNG 与渲染核验
 
 ```bash
-python scripts/render_check.py --pptx /app/output/deck.pptx --out-dir /app/output --work /app/work
+python scripts/render_check.py --pptx /app/output/deck.pptx \
+  --out-dir /app/output --work /app/work
 ```
 
-脚本依次做：LibreOffice 转 PDF → pdftoppm 逐页 PNG → 校验。若脚本失败，手动执行并逐项核对：
+等价手工命令：
 
 ```bash
 soffice --headless --convert-to pdf --outdir /app/output /app/output/deck.pptx
@@ -182,90 +168,101 @@ pdftoppm -png -r 150 /app/output/deck.pdf /app/output/slide
 pdftotext -layout /app/output/deck.pdf /app/work/deck.pdf.txt
 ```
 
-**校验清单（`render_check.py` 逐项记入 `render_report.json`）**：
-- PDF 页数 == pptx 页数；逐页 PNG 存在且非空白。
-- pptx 中每页标题/关键数字在 PDF 文本中出现（用 `deck.pdf.txt` 比对），缺失=字体替换或内容丢失。
-- 图片是否进入导出（对比 PNG 非空白区域 / PDF 图片对象）。
-- 字体替换：`soffice` 的 stderr 警告 + `fc-list` 可用字体 vs 模板要求字体，不匹配则记录。
-- 批量一致性：内容页标题 `left/top/width/height` 一致（脚本自动比对），页脚/页码一致。
-- 溢出：脚本按「字号×行数×行高」保守估算每形状文本 vs 容器高度，标记越界；模型最终目检关键页 PNG。
-- 证据完整性：`evidence_map.json` 每页有来源定位（`source.ref`）与锚点（非封面/章节页）。
+检查：
+- PDF 页数等于 pptx 页数，`slide-*.png` 齐全且非空白；
+- 每页标题在 PDF 文本中出现；缺失可能表示字体替换或内容丢失；
+- 逐页 PNG 目检文字溢出、图像缺失、图例可读性、页脚页码和整册一致性；
+- `fc-list` 与模板字体比对，记录回退，不硬编码不存在的字体。
 
-任何一项不达标：回到 §7 修复，重导出，最多 2 轮；仍不达标的页在 `result.json` 标 `status=partial` 并写明原因。
+`render_report.json` 的 `core_pass` 只覆盖文件/导出/渲染检查；字体风险单列，不自动把整册判失败。LibreOffice 不可用时核心导出检查应失败，状态如实写 `partial`，不能用模拟图冒充真实预览。
 
-## 9. 批量一致性与完整性（阶段 8 收尾）
+## 9. 结构、证据与契约审计
 
-全册统一：标题 `left/top`、正文左边距、页脚文本、页码字号与位置、留白。构建脚本的收尾遍历统一这些值；人工复核不得出现“前几页是新模板、后几页是旧样式”。
-
-完整性：从封面到结论的主要页型齐全（封面、问题、方法、结果、局限、结论至少覆盖），六类要素（论文主线、页结构、图表引用、讲解逻辑、模板约束、导出渲染）均有可查证据。
-
-## 10. 交付物与 result.json（阶段 9）
-
-最终 `/app/output` 至少包含：
-
-- `deck.pptx`（可编辑、继承模板）
-- `deck.pdf`、`slide-*.png`（渲染预览）
-- `evidence_map.json`（每页：页号、页型、主张、图/表引用、原文定位、锚点、不确定性）
-- `template_report.json`（模板剖析 + 页型→版式映射 + 字体/色 + 替代方案记录）
-- `render_report.json`（导出/渲染/一致性校验与偏差）
-- `result.json`（下详）
-
-`result.json` 用 `finalize.py` 自动汇总（手动补写亦可，但字段必须一致）：
+先按 §10 写草稿 `result.json`，再运行：
 
 ```bash
-python scripts/finalize.py --case /input/case.json --out-dir /app/output \
-  --work /app/work --plan /app/work/plan.json --template /app/work/template.json
+python scripts/audit_deck.py --pptx /app/output/deck.pptx \
+  --plan /app/work/plan.json --evidence /app/output/evidence_map.json \
+  --case /input/case.json --result /app/output/result.json \
+  --source-text /app/work/paper.txt --out /app/output/audit_report.json
 ```
 
-要求：**先读取 `case.json` 的 `output_contract`，逐字段如实填写**（`finalize.py` 会按字段名猜测填充、猜不到填 `null`，代理需人工复核并补值；无法提供则填 `null` 并在 `status` 或 `uncertainty` 说明）。再补充标准字段：
+起始稿适配可重复传入 `--source-text /app/work/starting_text.txt`。审计包括：
+
+- 固定页数、pptx 可读性、实际版式属于目标模板、内容页未误用封面；
+- 模板哈希、字号下限、形状越界、图片缺失、成品图片比例/裁切、表格构建失败与过密；
+- 讲稿、页级来源、锚点是否能于原文或指定页定位；
+- 主要页型覆盖、`result.json` 的 `case_id` 与原始 `output_contract` 字段；
+- 变更记录中未解决的溢出、丢正文或表格失败。
+
+`core_pass=false` 必须回修或标 `partial`；警告也要逐项解决或写明可接受理由。审计通过不认证科学质量，仍须对照源材料复核关键数字和图表。
+
+## 10. 最终产物与 result.json
+
+`/app/output` 至少包含：
+
+- `deck.pptx`、`deck.pdf`、`slide-*.png`；
+- `evidence_map.json`、`template_report.json`、`render_report.json`、`audit_report.json`；
+- `result.json`。
+
+**逐字段读取原始 `output_contract` 并填写，不得按字段名猜值，不得用自动生成的 `null` 代替可读结果。** 无法提供的字段填 `null`，同时在 `uncertainty` 说明原因。保留契约原有字段，再补充：
 
 ```json
 {
-  "case_id": "…",
+  "case_id": "与输入完全一致",
   "status": "success | partial | failed",
-  "artifacts": {"pptx": "/app/output/deck.pptx", "pdf": "/app/output/deck.pdf", "previews": ["/app/output/slide-1.png"], "evidence": "/app/output/evidence_map.json"},
-  "slide_count": 12,
-  "page_plan": [...],            // 复用 plan.json 的 slides 数组
-  "evidence_map": [...],         // 与 evidence_map.json 同源
-  "template_usage": {...},       // 母版/版式/占位符继承摘要
-  "rendering": {...},            // 渲染与一致性结论
-  "change_log": [...],           // 每次改动的 时间/动作/原因/影响页
-  "sources": [...],              // 输入文件路径与版本
-  "uncertainty": {...}           // 对主观判断/缺失材料的诚实说明
+  "artifacts": {"pptx": "/app/output/deck.pptx", "pdf": "/app/output/deck.pdf",
+                 "previews": ["/app/output/slide-1.png"], "evidence": "/app/output/evidence_map.json"},
+  "slide_count": 7,
+  "page_plan": [],
+  "evidence_map": [],
+  "template_usage": {},
+  "rendering": {},
+  "change_log": [],
+  "sources": [],
+  "uncertainty": {}
 }
 ```
 
-状态语义：全部页型齐全、渲染校验通过 = `success`；部分页/要素缺失但产物可打开 = `partial`；无法生成可打开 pptx = `failed`。材料缺失、无法判断、运行失败要**分别**说明，不混写。不编造分数、软件状态或科学数据。
+状态：
+- `success`：契约字段完整，主要页型齐全，真实导出和核心审计通过，警告已解决或有依据地说明；
+- `partial`：存在可打开产物，但有明确的材料缺失、未解决检查或未完成页；
+- `failed`：无法生成可打开的 pptx。
 
-## 11. 自检清单（提交前逐项过）
+材料缺失、无法判断、运行失败分别记录。`sources` 写实际路径与哈希；`change_log` 写动作、原因、影响页，不编造版本或分数。
 
-- [ ] 是否真的加载了目标模板并用其 layout 建页（而非默认模板/纯文本框）？
-- [ ] 每页数字/图号/结论是否逐字来自原文，evidence 有锚点与页码？
-- [ ] 是否有正文 < 14pt、图注 < 10pt 的页面？是否有文本溢出？
-- [ ] 图片是否等比（无拉伸）、图号与正文引用一致？
-- [ ] 封面→结论页型齐全，页脚/页码/标题位置全册一致？
-- [ ] PDF 页数=pptx 页数，PNG 齐全非空白，字体替换/丢图已记录？
-- [ ] `result.json` 覆盖 output_contract 全部字段 + case_id，状态诚实？
+## 11. 提交前逐项自检
 
-## 12. 异常处理速查
+- [ ] 实际听众、时长、语言、固定页数与任务书一致。
+- [ ] 起始稿要求适配时，其全部必需文字、图、表、数字和备注均已迁移。
+- [ ] 每页实际版式属于目标模板，内容页未误用封面，母版/主题未被整体覆盖。
+- [ ] 每个数字、图号、结论都有原文锚点和页码；图表与数据对应。
+- [ ] 无图文重叠、拉伸、缺图、越界、低于字号下限或未说明的残余溢出。
+- [ ] 封面到结论页型完整，讲稿适配时长，页脚/页码/标题位置一致。
+- [ ] PDF/PNG 为真实导出，页数一致，字体替换与偏差已记录。
+- [ ] `result.json` 逐字段满足原始契约，`case_id` 正确，状态与不确定性诚实。
+- [ ] 第三人可按脚本、源文件、哈希和报告复跑并逐页核对。
+
+## 12. 异常处理
 
 | 异常 | 处置 |
 |-|-|
-| 模板缺版式/占位符 | §6 替代策略；记录到 template_report |
-| 文本框溢出 | §7C 阶梯降字→精简→拆页；不破硬下限 |
-| 字体缺失 | fc-list 找 metric 兼容回退；记录替换，不硬编码不存在的字体 |
-| 图源失效/缺失 | 保留占位图 + `uncertainty=high`；从 PDF 重新抽取 |
-| 导出失败 | 检查 soffice 版本/路径，换 `--convert-to pdf:writer_pdf_Export` 或逐页 PNG 兜底；记录 |
-| 脚本异常 | 读报错；按本文规则内联 python-pptx 重建；同一失败不重复第三次 |
+| 起始稿图片/表格遗漏 | 重跑 `extract`，逐页对照并补入 plan |
+| 模板缺版式/占位符 | 选择合适替代版式/形状，记录 change_log，不丢内容 |
+| 页数不符 | 修正 plan 后重建；不得靠隐藏页或空白页凑数 |
+| 文本溢出 | 精简→拆页→重渲染；字号不降破下限 |
+| 字体缺失 | 选择可用回退并记录；验证 PDF 文本与版式 |
+| 图源失效 | 从原 PDF/起始稿重抽取；仍缺失则标不确定 |
+| 导出失败 | 检查 soffice 与路径，保留 pptx 和日志，标 partial |
+| 锚点不符 | 回查原文并修正定位/表述；不得删除不利证据 |
+| 契约缺字段 | 打开 case.json 逐字段补齐，禁止猜值 |
 
-## 13. 可复用资源
+## 13. 资源
 
-> **脚本路径**：本 Skill 的脚本与本 `SKILL.md` 同目录，运行时常位于 `/skills/weekly-skill/scripts/` 或 `/app/submission/scripts/`。执行前先 `ls /skills/weekly-skill/scripts /app/submission/scripts 2>/dev/null` 定位；两个路径都找不到时，按本文规则用内联 python-pptx 代码回退（规则以本文为准，脚本只是实现）。
-
-- `scripts/build_deck.py`：`inspect`（模板剖析）/ `build`（plan→pptx+evidence）两个子命令，是模板适配层。
-- `scripts/render_check.py`：导出 + 渲染 + 批量一致性 + 溢出估算 + 证据完整性校验，输出 `render_report.json`。
-- `scripts/finalize.py`：汇总 `result.json`（覆盖 output_contract 字段 + case_id + 标准字段）。
-- `reference/typography_scale.md`：字号阶梯与对比度规则。
-- `reference/layout_mapping.md`：页型→版式映射与占位符替代约定。
-- `reference/quality_checklist.md`：逐项自查清单（与 §11 同源）。
-- `examples/minimal_call.md`：最小调用示例（标明为示意，非正式案例结果）。
+- `scripts/build_deck.py`：`inspect`、`extract`、`build`。
+- `scripts/render_check.py`：真实导出与渲染核心检查。
+- `scripts/audit_deck.py`：结构、证据、页数和原始契约审计。
+- `reference/typography_scale.md`：字号与颜色规则。
+- `reference/layout_mapping.md`：版式映射和占位符替代。
+- `reference/quality_checklist.md`：逐项自查。
+- `examples/minimal_call.md`：合成输入的最小调用示例，非正式案例结果。
