@@ -48,7 +48,7 @@ description: 把学术论文或研究材料组织成可编辑演示稿，并真�
 6. **讲稿备注** → 每页写讲稿与证据定位（已并入 plan/evidence）
 7. **导出渲染** → PDF + 逐页 PNG（§8）
 8. **渲染校验与批量一致性** → `render_check.py`（§8、§9）
-9. **交付** → 写 `result.json` 与自检（§10、§11）
+9. **交付** → `finalize.py` 汇总 `result.json` + 自检（§10、§11）
 
 ## 4. 解析源材料（阶段 2）
 
@@ -117,6 +117,7 @@ pdftoppm -png -r 200 -f <figpage> -l <figpage> /input/paper.pdf /app/work/figpag
 - `claim` 是页级主张，必须能被该页内容与证据支持；无法支持时改写为主张较弱但更准确的表述。
 - `evidence.source.ref` 与 `anchor` 必须逐字/逐数来自原文；拿不准就写 `"uncertainty": "high"` 并说明。
 - 图号（`caption` 里的“图 N”）必须与正文引用一致，并尽量沿用原文图号；若重新编号，在 evidence 里注明映射。
+- 可选顶层 `"fonts": {"latin": "...", "ea": "..."}` 用于**字体回退**（仅当模板字体在导出环境缺失时设置，缺省继承主题）；要点可加 `"emphasize": true` 用主题强调色，`"font"`/`"font_ea"` 单点覆盖。
 
 ## 6. 模板剖析（阶段 4）
 
@@ -181,13 +182,14 @@ pdftoppm -png -r 150 /app/output/deck.pdf /app/output/slide
 pdftotext -layout /app/output/deck.pdf /app/work/deck.pdf.txt
 ```
 
-**校验清单（逐项记入 `render_report.json`）**：
+**校验清单（`render_check.py` 逐项记入 `render_report.json`）**：
 - PDF 页数 == pptx 页数；逐页 PNG 存在且非空白。
 - pptx 中每页标题/关键数字在 PDF 文本中出现（用 `deck.pdf.txt` 比对），缺失=字体替换或内容丢失。
 - 图片是否进入导出（对比 PNG 非空白区域 / PDF 图片对象）。
 - 字体替换：`soffice` 的 stderr 警告 + `fc-list` 可用字体 vs 模板要求字体，不匹配则记录。
-- 溢出：逐页 PNG 观察文本是否越界/被裁（脚本做保守检测，模型最终目检 1–2 页关键页）。
-- 批号一致性：标题位置/字号、页脚、页码跨页一致。
+- 批量一致性：内容页标题 `left/top/width/height` 一致（脚本自动比对），页脚/页码一致。
+- 溢出：脚本按「字号×行数×行高」保守估算每形状文本 vs 容器高度，标记越界；模型最终目检关键页 PNG。
+- 证据完整性：`evidence_map.json` 每页有来源定位（`source.ref`）与锚点（非封面/章节页）。
 
 任何一项不达标：回到 §7 修复，重导出，最多 2 轮；仍不达标的页在 `result.json` 标 `status=partial` 并写明原因。
 
@@ -208,7 +210,14 @@ pdftotext -layout /app/output/deck.pdf /app/work/deck.pdf.txt
 - `render_report.json`（导出/渲染/一致性校验与偏差）
 - `result.json`（下详）
 
-`result.json` 要求：**先读取 `case.json` 的 `output_contract`，逐字段如实填写**（值可为路径/数字/字符串/null；无法提供则填 `null` 并在 `status` 或 `uncertainty` 说明）。再补充标准字段：
+`result.json` 用 `finalize.py` 自动汇总（手动补写亦可，但字段必须一致）：
+
+```bash
+python scripts/finalize.py --case /input/case.json --out-dir /app/output \
+  --work /app/work --plan /app/work/plan.json --template /app/work/template.json
+```
+
+要求：**先读取 `case.json` 的 `output_contract`，逐字段如实填写**（`finalize.py` 会按字段名猜测填充、猜不到填 `null`，代理需人工复核并补值；无法提供则填 `null` 并在 `status` 或 `uncertainty` 说明）。再补充标准字段：
 
 ```json
 {
@@ -254,7 +263,8 @@ pdftotext -layout /app/output/deck.pdf /app/work/deck.pdf.txt
 > **脚本路径**：本 Skill 的脚本与本 `SKILL.md` 同目录，运行时常位于 `/skills/weekly-skill/scripts/` 或 `/app/submission/scripts/`。执行前先 `ls /skills/weekly-skill/scripts /app/submission/scripts 2>/dev/null` 定位；两个路径都找不到时，按本文规则用内联 python-pptx 代码回退（规则以本文为准，脚本只是实现）。
 
 - `scripts/build_deck.py`：`inspect`（模板剖析）/ `build`（plan→pptx+evidence）两个子命令，是模板适配层。
-- `scripts/render_check.py`：导出 + 渲染 + 一致性校验，输出 `render_report.json`。
+- `scripts/render_check.py`：导出 + 渲染 + 批量一致性 + 溢出估算 + 证据完整性校验，输出 `render_report.json`。
+- `scripts/finalize.py`：汇总 `result.json`（覆盖 output_contract 字段 + case_id + 标准字段）。
 - `reference/typography_scale.md`：字号阶梯与对比度规则。
 - `reference/layout_mapping.md`：页型→版式映射与占位符替代约定。
 - `reference/quality_checklist.md`：逐项自查清单（与 §11 同源）。
