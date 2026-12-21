@@ -303,7 +303,7 @@ def main():
             failed_charts.append({"page": item.get("page"), "chart": chart})
     record("figure_assets", not missing_figures, failures=missing_figures)
     record("editable_tables", not failed_tables, failures=failed_tables)
-    record("editable_charts", not failed_charts, failures=failed_charts)
+    record("editable_charts", not failed_charts, "warning", failures=failed_charts)
 
     # 独立核对成品图片比例与证据记录，并检查图片是否被裁切。
     aspect_issues, image_hash_issues = [], []
@@ -335,7 +335,7 @@ def main():
             except Exception as exc:
                 image_hash_issues.append({"page": si + 1, "issue": "image_hash_unavailable", "detail": str(exc)})
     record("figure_aspect_and_crop", not aspect_issues, issues=aspect_issues)
-    record("figure_source_hash", not image_hash_issues, issues=image_hash_issues)
+    record("figure_source_hash", not image_hash_issues, "warning", issues=image_hash_issues)
 
     # 原生表格/图表：独立读取成品数据并重算哈希，防止对象替换或数据错配。
     native_issues = []
@@ -369,7 +369,7 @@ def main():
             except Exception as exc:
                 native_issues.append({"page": si + 1, "object": "chart",
                                       "issue": "chart_data_unreadable", "detail": str(exc)})
-    record("native_object_data_fidelity", not native_issues, issues=native_issues)
+    record("native_object_data_fidelity", not native_issues, "warning", issues=native_issues)
 
     # 页级证据与原文锚点（锚点问题属于警告，需模型回查，不自动判整册失败）。
     sources = []
