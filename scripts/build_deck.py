@@ -271,7 +271,27 @@ def extract_chart(shape):
                 "note": "该图表需回查内嵌工作簿或原始数据，不得凭图猜数"}
 
 
-def extract_deck(path, out_path, media_dir):
+def starting_text(report):
+    """把起始稿提取结果写成按页分隔的纯文本，供锚点与数字核验。"""
+    chunks = []
+    for slide in report.get("slides", []):
+        lines = ["Slide %s" % slide.get("page")]
+        lines.extend(t.get("text", "") for t in slide.get("texts", []))
+        for table in slide.get("tables", []):
+            lines.extend(" | ".join(str(cell) for cell in row) for row in table.get("rows", []))
+        for chart in slide.get("charts", []):
+            if chart.get("status") == "ok":
+                lines.append("Chart: " + " | ".join(str(c) for c in chart.get("categories", [])))
+                for series in chart.get("series", []):
+                    lines.append("%s | %s" % (series.get("name"), " | ".join(
+                        "" if v is None else str(v) for v in series.get("values", []))))
+        if slide.get("notes"):
+            lines.append(slide["notes"])
+        chunks.append("\n".join(lines))
+    return "\f".join(chunks)
+
+
+def extract_deck(path, out_path, media_dir, text_out=None):
     """提取起始稿的文字、备注、图片、表格和原生图表；不修改原稿。"""
     prs = Presentation(path)
     os.makedirs(media_dir, exist_ok=True)
@@ -318,7 +338,11 @@ def extract_deck(path, out_path, media_dir):
         report["slides"].append(item)
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
-    print("extract ok -> %s (slides=%d, media=%s)" % (out_path, len(report["slides"]), media_dir))
+    if text_out:
+        with open(text_out, "w", encoding="utf-8") as f:
+            f.write(starting_text(report))
+    print("extract ok -> %s (slides=%d, media=%s%s)" % (
+        out_path, len(report["slides"]), media_dir, ", text=%s" % text_out if text_out else ""))
 
 
 # ----------------------------------------------------------------------------
@@ -900,11 +924,16 @@ def build(plan, template_path, out_pptx, out_evidence):
         _body_ph, overflows = write_body(slide, bullets, body_ph=body_ph)
 
         visual_boxes = allocate_visual_boxes(visual_box, bool(figures), has_table, has_chart)
-        if len(visual_boxes) > 1:
+        if set(visual_boxes) == {"figures", "table"}:
+            # 图 + 表：沿用已验证的上下分区，避免窄列压缩坐标轴与表格。
+            bx, by, bw, bh = visual_box
+            th = max(0.6, bh * 0.48)
+            visual_boxes = {"table": (bx, by, bw, th),
+                            "figures": (bx, by + th + 0.15, bw, max(0.5, bh - th - 0.15))}
+            change_log.append({"page": i + 1, "action": "split_table_figure_regions"})
+        elif len(visual_boxes) > 1:
             change_log.append({"page": i + 1, "action": "split_visual_groups",
                                "groups": list(visual_boxes.keys())})
-            if figures and has_table:
-                change_log.append({"page": i + 1, "action": "split_table_figure_regions"})
         single_visual = len(visual_boxes) == 1 and not explicit_box
         pic_ph = find_placeholder(slide, PP_PLACEHOLDER.PICTURE) if single_visual and figures else None
         table_ph = find_placeholder(slide, PP_PLACEHOLDER.TABLE) if single_visual and has_table else None
@@ -1007,12 +1036,13 @@ def main():
     p3.add_argument("--pptx", required=True)
     p3.add_argument("--out", required=True)
     p3.add_argument("--media-dir", required=True)
+    p3.add_argument("--text-out", help="可选：写出按页分隔的纯文本，供锚点核验")
 
     a = ap.parse_args()
     if a.cmd == "inspect":
         inspect_pptx(a.pptx, a.out)
     elif a.cmd == "extract":
-        extract_deck(a.pptx, a.out, a.media_dir)
+        extract_deck(a.pptx, a.out, a.media_dir, a.text_out)
     elif a.cmd == "build":
         with open(a.plan, "r", encoding="utf-8") as f:
             plan = json.load(f)
