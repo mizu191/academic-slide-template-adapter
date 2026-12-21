@@ -16,7 +16,7 @@
     },
     "result_fields": {
       "type": "object",
-      "description": "原始 output_contract 中非标准字段的显式值；不得按字段名猜值。标准字段由流水线从真实产物生成。"
+      "description": "原始 output_contract 中非标准字段的显式值；不得按字段名猜值。写 result.json 时逐字段对照 case.json，无法确定的字段填 null 并在 uncertainty 说明。"
     },
     "uncertainty": {"type": "object"},
     "status_override": {"enum": [null, "partial"]}
